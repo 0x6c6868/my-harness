@@ -1,0 +1,27 @@
+# Go binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+
+# Local secrets & environment
+.env
+.env.*
+!.env.example
+
+# Local traces, eval outputs & scratch
+/traces/
+/tmp/
+*.log
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
