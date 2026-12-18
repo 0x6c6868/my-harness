@@ -1,0 +1,106 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config 保存单次 Agent 运行所需的全部配置。
+// Provider 用于区分协议实现（默认 "deepseek"，兼容 OpenAI 协议，后续可扩展 "anthropic" / "gemini" 等）。
+type Config struct {
+	Provider    string
+	BaseURL     string
+	APIKey      string
+	Model       string
+	Temperature float64
+	MaxSteps    int
+	Timeout     time.Duration
+	WorkDir     string
+	TraceFile   string
+}
+
+// Default 返回一组安全、可直接用于本地开发的默认配置（默认指向 DeepSeek，不含密钥）。
+func Default() Config {
+	wd, _ := os.Getwd()
+	return Config{
+		Provider:    "deepseek",
+		BaseURL:     "https://api.deepseek.com/v1",
+		Model:       "deepseek-chat",
+		Temperature: 0.2,
+		MaxSteps:    15,
+		Timeout:     2 * time.Minute,
+		WorkDir:     wd,
+	}
+}
+
+// FromEnv 在默认值基础上读取环境变量覆盖配置。
+// 支持的环境变量：
+//   - HARNESS_PROVIDER (默认 deepseek)
+//   - HARNESS_BASE_URL / DEEPSEEK_BASE_URL / OPENAI_BASE_URL
+//   - HARNESS_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY
+//   - HARNESS_MODEL (默认 deepseek-chat)
+//   - HARNESS_MAX_STEPS
+//   - HARNESS_WORKDIR
+//   - HARNESS_TRACE_FILE
+func FromEnv() Config {
+	cfg := Default()
+	if v := strings.TrimSpace(os.Getenv("HARNESS_PROVIDER")); v != "" {
+		cfg.Provider = strings.ToLower(v)
+	}
+	if v := firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), os.Getenv("DEEPSEEK_BASE_URL"), os.Getenv("OPENAI_BASE_URL")); v != "" {
+		cfg.BaseURL = strings.TrimRight(v, "/")
+	}
+	if v := firstNonEmpty(os.Getenv("HARNESS_API_KEY"), os.Getenv("DEEPSEEK_API_KEY"), os.Getenv("OPENAI_API_KEY")); v != "" {
+		cfg.APIKey = v
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_MODEL")); v != "" {
+		cfg.Model = v
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_MAX_STEPS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxSteps = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_WORKDIR")); v != "" {
+		cfg.WorkDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_TRACE_FILE")); v != "" {
+		cfg.TraceFile = v
+	}
+	return cfg
+}
+
+// Validate 校验运行前必须满足的配置项。
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.Provider) == "" {
+		return errors.New("config: provider is required")
+	}
+	if strings.TrimSpace(c.BaseURL) == "" {
+		return errors.New("config: base_url is required")
+	}
+	if strings.TrimSpace(c.APIKey) == "" {
+		return errors.New("config: api_key is required (set DEEPSEEK_API_KEY or HARNESS_API_KEY)")
+	}
+	if strings.TrimSpace(c.Model) == "" {
+		return errors.New("config: model is required")
+	}
+	if c.MaxSteps <= 0 {
+		return errors.New("config: max_steps must be > 0")
+	}
+	if c.Timeout <= 0 {
+		return errors.New("config: timeout must be > 0")
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
