@@ -42,7 +42,9 @@ func Default() Config {
 //   - HARNESS_BASE_URL / DEEPSEEK_BASE_URL / OPENAI_BASE_URL
 //   - HARNESS_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY
 //   - HARNESS_MODEL (默认 deepseek-chat)
-//   - HARNESS_MAX_STEPS
+//   - HARNESS_TEMPERATURE (默认 0.2，范围 0~2)
+//   - HARNESS_MAX_STEPS (默认 15)
+//   - HARNESS_TIMEOUT (默认 2m，支持 Go duration 如 30s / 2m)
 //   - HARNESS_WORKDIR
 //   - HARNESS_TRACE_FILE
 func FromEnv() Config {
@@ -59,9 +61,19 @@ func FromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("HARNESS_MODEL")); v != "" {
 		cfg.Model = v
 	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_TEMPERATURE")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			cfg.Temperature = f
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("HARNESS_MAX_STEPS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.MaxSteps = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_TIMEOUT")); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Timeout = d
 		}
 	}
 	if v := strings.TrimSpace(os.Getenv("HARNESS_WORKDIR")); v != "" {
@@ -86,6 +98,9 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Model) == "" {
 		return errors.New("config: model is required")
+	}
+	if c.Temperature < 0 || c.Temperature > 2 {
+		return errors.New("config: temperature must be between 0 and 2")
 	}
 	if c.MaxSteps <= 0 {
 		return errors.New("config: max_steps must be > 0")
