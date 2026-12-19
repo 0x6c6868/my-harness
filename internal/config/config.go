@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const deepSeekAPIKeyEnv = "MY_HARNESS_DEEPSEEK_API_KEY"
+
 // Config 保存单次 Agent 运行所需的全部配置。
 // Provider 用于区分协议实现（默认 "deepseek"，兼容 OpenAI 协议，后续可扩展 "anthropic" / "gemini" 等）。
 type Config struct {
@@ -40,7 +42,7 @@ func Default() Config {
 // 支持的环境变量：
 //   - HARNESS_PROVIDER (默认 deepseek)
 //   - HARNESS_BASE_URL / DEEPSEEK_BASE_URL / OPENAI_BASE_URL
-//   - HARNESS_API_KEY / DEEPSEEK_API_KEY / OPENAI_API_KEY
+//   - HARNESS_API_KEY / MY_HARNESS_DEEPSEEK_API_KEY / OPENAI_API_KEY
 //   - HARNESS_MODEL (默认 deepseek-chat)
 //   - HARNESS_TEMPERATURE (默认 0.2，范围 0~2)
 //   - HARNESS_MAX_STEPS (默认 15)
@@ -52,12 +54,17 @@ func FromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("HARNESS_PROVIDER")); v != "" {
 		cfg.Provider = strings.ToLower(v)
 	}
-	if v := firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), os.Getenv("DEEPSEEK_BASE_URL"), os.Getenv("OPENAI_BASE_URL")); v != "" {
-		cfg.BaseURL = strings.TrimRight(v, "/")
+	// 按服务商配对地址和密钥，避免把实验密钥发给其他服务。HARNESS_* 可显式覆盖。
+	switch cfg.Provider {
+	case "deepseek":
+		cfg.BaseURL = firstNonEmpty(os.Getenv("DEEPSEEK_BASE_URL"), cfg.BaseURL)
+		cfg.APIKey = os.Getenv(deepSeekAPIKeyEnv)
+	case "openai":
+		cfg.BaseURL = os.Getenv("OPENAI_BASE_URL")
+		cfg.APIKey = os.Getenv("OPENAI_API_KEY")
 	}
-	if v := firstNonEmpty(os.Getenv("HARNESS_API_KEY"), os.Getenv("DEEPSEEK_API_KEY"), os.Getenv("OPENAI_API_KEY")); v != "" {
-		cfg.APIKey = v
-	}
+	cfg.BaseURL = strings.TrimRight(firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), cfg.BaseURL), "/")
+	cfg.APIKey = firstNonEmpty(os.Getenv("HARNESS_API_KEY"), cfg.APIKey)
 	if v := strings.TrimSpace(os.Getenv("HARNESS_MODEL")); v != "" {
 		cfg.Model = v
 	}
@@ -91,10 +98,19 @@ func (c Config) Validate() error {
 		return errors.New("config: provider is required")
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
+		if c.Provider == "openai" {
+			return errors.New("config: base_url is required (set OPENAI_BASE_URL or HARNESS_BASE_URL)")
+		}
 		return errors.New("config: base_url is required")
 	}
 	if strings.TrimSpace(c.APIKey) == "" {
-		return errors.New("config: api_key is required (set DEEPSEEK_API_KEY or HARNESS_API_KEY)")
+		switch c.Provider {
+		case "deepseek":
+			return errors.New("config: api_key is required (set " + deepSeekAPIKeyEnv + " or HARNESS_API_KEY)")
+		case "openai":
+			return errors.New("config: api_key is required (set OPENAI_API_KEY or HARNESS_API_KEY)")
+		}
+		return errors.New("config: api_key is required (set HARNESS_API_KEY)")
 	}
 	if strings.TrimSpace(c.Model) == "" {
 		return errors.New("config: model is required")
