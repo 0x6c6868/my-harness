@@ -32,30 +32,21 @@ func main() {
 		os.Exit(1)
 	}
 
-	req := buildRequest(opts)
+	agent := loop.NewAgent(client, loop.Options{
+		MaxSteps: opts.cfg.MaxSteps,
+		Timeout:  opts.cfg.Timeout,
+	})
 
 	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Day 3 单步占位：先验证生命周期守卫（MaxSteps/Timeout/Signal）；Day 5 接入多步工具循环。
-	var resp llm.ChatResponse
-	runRes, err := loop.RunWithLifecycle(sigCtx, loop.Options{
-		MaxSteps: opts.cfg.MaxSteps,
-		Timeout:  opts.cfg.Timeout,
-	}, func(ctx context.Context, _ int) (bool, error) {
-		var callErr error
-		resp, callErr = client.Chat(ctx, req)
-		if callErr != nil {
-			return false, callErr
-		}
-		return true, nil
-	})
+	result, err := agent.Run(sigCtx, buildRequest(opts))
 	if err != nil {
-		exitOnRunError(opts.cfg, runRes, err)
+		exitOnRunError(opts.cfg, result.RunResult, err)
 	}
 
-	printResponse(runRes, resp)
+	printResponse(result.RunResult, result.Response)
 }
 
 func parseCLI() cliOptions {
