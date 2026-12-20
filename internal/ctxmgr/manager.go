@@ -1,0 +1,238 @@
+package ctxmgr
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/0x6c6868/my-harness/internal/llm"
+)
+
+const (
+	// DefaultMaxHistoryChars 是 Build 输出历史消息（不含 System Prompt）的默认字符预算。
+	DefaultMaxHistoryChars = 60000
+)
+
+// Options 配置 ContextManager 的组装与裁剪边界。
+// MaxHistoryChars:
+//   - 0 表示使用默认值 DefaultMaxHistoryChars
+//   - >0 表示启用滑动窗口预算（按原子组淘汰旧历史）
+//   - <0 表示不做历史裁剪
+type Options struct {
+	SystemPrompt       string
+	MaxHistoryChars    int
+	MaxToolOutputChars int
+	TruncateKeywords   []string
+}
+
+// Manager 负责管理完整对话历史，并在每次调用模型前组装高信噪比、结构合法的消息视图。
+// 设计原则：
+//  1. System Prompt 独立存放，Build 时始终置于索引 0，绝不因历史裁剪被误删；
+//  2. 内部保留全量原始历史（供 Trace/审计/后续 Compaction 使用），Build 输出裁剪与截断后的视图；
+//  3. 历史裁剪以不可拆分的「原子组」为单位，确保 assistant(tool_calls) 与对应 tool 结果成对出现。
+type Manager struct {
+	systemPrompt string
+	history      []llm.Message
+	opts         Options
+}
+
+func New(opts Options) *Manager {
+	if opts.MaxHistoryChars == 0 {
+		opts.MaxHistoryChars = DefaultMaxHistoryChars
+	}
+	if opts.MaxToolOutputChars <= 0 {
+		opts.MaxToolOutputChars = DefaultMaxToolOutputChars
+	}
+	return &Manager{
+		systemPrompt: strings.TrimSpace(opts.SystemPrompt),
+		opts:         opts,
+	}
+}
+
+// SystemPrompt 返回当前独立的系统提示词。
+func (m *Manager) SystemPrompt() string {
+	return m.systemPrompt
+}
+
+// SetSystemPrompt 更新独立的系统提示词，不影响已有历史消息。
+func (m *Manager) SetSystemPrompt(prompt string) {
+	m.systemPrompt = strings.TrimSpace(prompt)
+}
+
+// AddUser 追加一条用户消息。
+func (m *Manager) AddUser(content string) {
+	m.history = append(m.history, llm.Message{
+		Role:    llm.RoleUser,
+		Content: content,
+	})
+}
+
+// AddAssistant 追加一条模型回复消息（可包含普通文本与 ToolCalls）。
+func (m *Manager) AddAssistant(msg llm.Message) {
+	cp := cloneMessage(msg)
+	cp.Role = llm.RoleAssistant
+	m.history = append(m.history, cp)
+}
+
+// AddToolResult 追加一条工具执行结果（原始完整内容保存在内部历史，Build 时再按预算截断）。
+func (m *Manager) AddToolResult(toolCallID, name, content string) error {
+	if strings.TrimSpace(toolCallID) == "" {
+		return errors.New("ctxmgr: tool_call_id is required for tool result")
+	}
+	m.history = append(m.history, llm.Message{
+		Role:       llm.RoleTool,
+		ToolCallID: toolCallID,
+		Name:       name,
+		Content:    content,
+	})
+	return nil
+}
+
+// AddMessage 通用消息追加入口。为防止 System Prompt 混入历史被裁剪，拒绝接收 RoleSystem。
+func (m *Manager) AddMessage(msg llm.Message) error {
+	switch msg.Role {
+	case llm.RoleSystem:
+		return errors.New("ctxmgr: system prompt must be set via Options.SystemPrompt or SetSystemPrompt")
+	case llm.RoleTool:
+		return m.AddToolResult(msg.ToolCallID, msg.Name, msg.Content)
+	case llm.RoleUser, llm.RoleAssistant:
+		m.history = append(m.history, cloneMessage(msg))
+		return nil
+	default:
+		return errors.New("ctxmgr: unsupported message role")
+	}
+}
+
+// History 返回内部保存的全量原始历史副本（不做截断与裁剪）。
+func (m *Manager) History() []llm.Message {
+	out := make([]llm.Message, len(m.history))
+	for i, msg := range m.history {
+		out[i] = cloneMessage(msg)
+	}
+	return out
+}
+
+// Build 组装本次发给大模型的消息切片：
+//   - System Prompt 始终位于最前（若非空）；
+//   - 超长工具输出按配置截断为结构化 XML 视图；
+//   - 超出历史预算时按「原子组」从旧到新整组淘汰，至少保留最新 1 组。
+func (m *Manager) Build() []llm.Message {
+	truncOpts := TruncateOptions{
+		MaxChars: m.opts.MaxToolOutputChars,
+		Keywords: m.opts.TruncateKeywords,
+	}
+
+	viewHistory := make([]llm.Message, len(m.history))
+	for i, msg := range m.history {
+		cp := cloneMessage(msg)
+		if cp.Role == llm.RoleTool {
+			cp.Content = TruncateToolOutput(cp.Content, truncOpts)
+		}
+		viewHistory[i] = cp
+	}
+
+	groups := splitAtomicGroups(viewHistory)
+	selectedGroups := selectRecentGroups(groups, m.opts.MaxHistoryChars)
+
+	totalMsgs := 0
+	for _, g := range selectedGroups {
+		totalMsgs += len(g)
+	}
+	if m.systemPrompt != "" {
+		totalMsgs++
+	}
+
+	result := make([]llm.Message, 0, totalMsgs)
+	if m.systemPrompt != "" {
+		result = append(result, llm.Message{
+			Role:    llm.RoleSystem,
+			Content: m.systemPrompt,
+		})
+	}
+	for _, g := range selectedGroups {
+		result = append(result, g...)
+	}
+	return result
+}
+
+// splitAtomicGroups 将扁平消息切片划分为不可拆分的原子组：
+//   - assistant(含 ToolCalls) + 紧随其后与之对应的所有 tool 结果 → 绑定为同一组；
+//   - user / 普通 assistant → 各自成组；
+//   - 意外出现的前置孤儿 tool 消息会被直接过滤，防止发给 API 触发 HTTP 400。
+func splitAtomicGroups(msgs []llm.Message) [][]llm.Message {
+	var groups [][]llm.Message
+	for i := 0; i < len(msgs); {
+		msg := msgs[i]
+		if msg.Role == llm.RoleTool {
+			// 孤儿 tool 消息没有前置 assistant(tool_calls)，跳过以保护协议合法性。
+			i++
+			continue
+		}
+		if msg.Role == llm.RoleAssistant && len(msg.ToolCalls) > 0 {
+			expected := make(map[string]struct{}, len(msg.ToolCalls))
+			for _, tc := range msg.ToolCalls {
+				if tc.ID != "" {
+					expected[tc.ID] = struct{}{}
+				}
+			}
+			group := []llm.Message{msg}
+			j := i + 1
+			for j < len(msgs) && msgs[j].Role == llm.RoleTool {
+				if _, ok := expected[msgs[j].ToolCallID]; ok || len(expected) == 0 {
+					group = append(group, msgs[j])
+				}
+				j++
+			}
+			groups = append(groups, group)
+			i = j
+			continue
+		}
+		groups = append(groups, []llm.Message{msg})
+		i++
+	}
+	return groups
+}
+
+// selectRecentGroups 按预算从最新原子组向前选取，保证顺序不变且至少保留最新 1 组。
+func selectRecentGroups(groups [][]llm.Message, maxChars int) [][]llm.Message {
+	if len(groups) == 0 || maxChars < 0 {
+		return groups
+	}
+
+	used := 0
+	startIdx := len(groups)
+	for i := len(groups) - 1; i >= 0; i-- {
+		size := groupChars(groups[i])
+		// 永远至少保留最新 1 组，避免单组超预算时把消息列表删空。
+		if i < len(groups)-1 && used+size > maxChars {
+			break
+		}
+		used += size
+		startIdx = i
+	}
+	return groups[startIdx:]
+}
+
+func groupChars(group []llm.Message) int {
+	total := 0
+	for _, msg := range group {
+		total += messageChars(msg)
+	}
+	return total
+}
+
+func messageChars(msg llm.Message) int {
+	n := len([]rune(msg.Content)) + len([]rune(msg.Name)) + len([]rune(msg.ToolCallID))
+	for _, tc := range msg.ToolCalls {
+		n += len([]rune(tc.ID)) + len([]rune(tc.Function.Name)) + len([]rune(tc.Function.Arguments))
+	}
+	return n
+}
+
+func cloneMessage(msg llm.Message) llm.Message {
+	cp := msg
+	if len(msg.ToolCalls) > 0 {
+		cp.ToolCalls = make([]llm.ToolCall, len(msg.ToolCalls))
+		copy(cp.ToolCalls, msg.ToolCalls)
+	}
+	return cp
+}

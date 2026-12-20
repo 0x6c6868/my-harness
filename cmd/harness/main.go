@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/0x6c6868/my-harness/internal/config"
+	"github.com/0x6c6868/my-harness/internal/ctxmgr"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
 )
@@ -88,13 +89,15 @@ func newLLMClient(cfg config.Config, debug bool) (llm.Client, error) {
 }
 
 func buildRequest(opts cliOptions) llm.ChatRequest {
+	cm := ctxmgr.New(ctxmgr.Options{
+		SystemPrompt: "You are a concise, helpful engineering assistant.",
+	})
+	cm.AddUser(opts.prompt)
+
 	req := llm.ChatRequest{
 		Model:       opts.cfg.Model,
 		Temperature: opts.cfg.Temperature,
-		Messages: []llm.Message{
-			{Role: llm.RoleSystem, Content: "You are a concise, helpful engineering assistant."},
-			{Role: llm.RoleUser, Content: opts.prompt},
-		},
+		Messages:    cm.Build(),
 	}
 	if opts.demoTool {
 		req.Tools = []llm.ToolSpec{{
