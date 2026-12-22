@@ -54,13 +54,22 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return t, ok
 }
 
-// Specs 按字典序导出全部工具声明，确保发给 LLM 的 tools 前缀稳定。
-func (r *Registry) Specs() []llm.ToolSpec {
+// Names 按字典序返回所有已注册工具名称。
+func (r *Registry) Names() []string {
+	if r == nil {
+		return nil
+	}
 	names := make([]string, 0, len(r.items))
 	for name := range r.items {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	return names
+}
+
+// Specs 按字典序导出全部工具声明，确保发给 LLM 的 tools 前缀稳定。
+func (r *Registry) Specs() []llm.ToolSpec {
+	names := r.Names()
 
 	specs := make([]llm.ToolSpec, 0, len(names))
 	for _, name := range names {

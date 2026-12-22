@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/0x6c6868/my-harness/internal/ctxmgr"
+	"github.com/0x6c6868/my-harness/internal/tools"
+	"github.com/0x6c6868/my-harness/internal/trace"
 )
 
 // StopReason 明确区分一次 Agent 运行为何结束（Own your control flow）。
@@ -21,6 +25,9 @@ const (
 // ErrMaxStepsReached 表示循环在未自然结束前达到了配置的最大步数上限。
 var ErrMaxStepsReached = errors.New("loop: max steps reached")
 
+// ErrOutputTruncated 表示模型因达到最大输出长度被截断（finish_reason=length），不能视为正常完成。
+var ErrOutputTruncated = errors.New("loop: model output truncated (finish_reason=length)")
+
 // StepFunc 表示受控生命周期内的单步执行函数。
 // 返回 done=true 表示任务已完成，可以自然结束循环。
 type StepFunc func(ctx context.Context, step int) (done bool, err error)
@@ -32,10 +39,17 @@ type RunResult struct {
 	Duration   time.Duration
 }
 
-// Options 控制单次运行的生命周期边界。
+// Options 控制单次运行的生命周期边界与依赖装配。
 type Options struct {
-	MaxSteps int
-	Timeout  time.Duration
+	MaxSteps     int
+	Timeout      time.Duration
+	Model        string
+	Temperature  float64
+	SystemPrompt string
+	WorkDir      string
+	Tools        *tools.Registry
+	Context      ctxmgr.Options
+	Trace        *trace.Writer
 }
 
 // RunWithLifecycle 在明确的最大步数、超时与外部取消（如 Ctrl+C）守卫下执行多步循环。

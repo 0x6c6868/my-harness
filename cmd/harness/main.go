@@ -7,72 +7,140 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/0x6c6868/my-harness/internal/config"
-	"github.com/0x6c6868/my-harness/internal/ctxmgr"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
+	"github.com/0x6c6868/my-harness/internal/tools"
+	"github.com/0x6c6868/my-harness/internal/trace"
 )
 
+const defaultSystemPrompt = `You are a concise, helpful software engineering assistant.
+You have access to tools (read_file, write_file, run_shell) operating in the configured working directory.
+Use tools to inspect files, make edits, and verify results with commands or tests when appropriate.
+When a tool returns an error, read the error carefully and try to recover.`
+
 type cliOptions struct {
-	cfg      config.Config
-	prompt   string
-	demoTool bool
-	debug    bool
+	cfg    config.Config
+	prompt string
+	debug  bool
 }
 
 func main() {
-	opts := parseCLI()
+	os.Exit(run())
+}
+
+func run() int {
+	opts, ok := parseCLI()
+	if !ok {
+		return 2
+	}
+
+	workDir, err := resolveWorkDir(opts.cfg.WorkDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid workdir: %v\n", err)
+		return 1
+	}
+	opts.cfg.WorkDir = workDir
 
 	client, err := newLLMClient(opts.cfg, opts.debug)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init llm client: %v\n", err)
-		os.Exit(1)
+		return 1
+	}
+
+	registry, err := tools.NewDefaultRegistry(opts.cfg.WorkDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init tools: %v\n", err)
+		return 1
+	}
+
+	var tracer *trace.Writer
+	var tracePath string
+	if strings.TrimSpace(opts.cfg.TraceFile) != "" {
+		tracer, tracePath, err = trace.OpenFile(opts.cfg.TraceFile, trace.NewRunID())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "init trace: %v\n", err)
+			return 1
+		}
+		defer func() {
+			if closeErr := tracer.Close(); closeErr != nil {
+				fmt.Fprintf(os.Stderr, "close trace: %v\n", closeErr)
+			}
+		}()
 	}
 
 	agent := loop.NewAgent(client, loop.Options{
-		MaxSteps: opts.cfg.MaxSteps,
-		Timeout:  opts.cfg.Timeout,
+		MaxSteps:     opts.cfg.MaxSteps,
+		Timeout:      opts.cfg.Timeout,
+		Model:        opts.cfg.Model,
+		Temperature:  opts.cfg.Temperature,
+		SystemPrompt: defaultSystemPrompt,
+		WorkDir:      opts.cfg.WorkDir,
+		Tools:        registry,
+		Trace:        tracer,
 	})
 
 	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	result, err := agent.Run(sigCtx, buildRequest(opts))
+	result, err := agent.RunPrompt(sigCtx, opts.prompt)
 	if err != nil {
-		exitOnRunError(opts.cfg, result.RunResult, err)
+		return reportRunError(opts.cfg, result, tracePath, err)
 	}
 
-	printResponse(result.RunResult, result.Response)
+	printResponse(result, tracePath)
+	return 0
 }
 
-func parseCLI() cliOptions {
+func parseCLI() (cliOptions, bool) {
 	cfg := config.FromEnv()
 	var opts cliOptions
 
-	flag.BoolVar(&opts.demoTool, "demo-tool", false, "attach a sample tool schema to verify tool_calls parsing")
 	flag.BoolVar(&opts.debug, "debug", false, "print formatted HTTP request and raw response JSON to stderr")
 	flag.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
 	flag.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
 	flag.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
 	flag.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "overall run timeout, e.g. 30s, 2m (overrides HARNESS_TIMEOUT)")
+	flag.StringVar(&cfg.WorkDir, "workdir", cfg.WorkDir, "working directory for tools (overrides HARNESS_WORKDIR)")
+	flag.StringVar(&cfg.TraceFile, "trace", cfg.TraceFile, "JSONL trace file path or directory (overrides HARNESS_TRACE_FILE)")
 	flag.Parse()
 
 	opts.prompt = strings.TrimSpace(strings.Join(flag.Args(), " "))
 	if opts.prompt == "" {
-		fmt.Fprintln(os.Stderr, "Usage: harness [--debug] [--demo-tool] [--model M] [--temperature T] [--max-steps N] [--timeout D] <prompt>")
-		os.Exit(2)
+		fmt.Fprintln(os.Stderr, "Usage: harness [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--timeout D] <prompt>")
+		return opts, false
 	}
 	if err := cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(1)
+		return opts, false
 	}
 	opts.cfg = cfg
-	return opts
+	return opts, true
+}
+
+func resolveWorkDir(dir string) (string, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return os.Getwd()
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", abs)
+	}
+	return abs, nil
 }
 
 func newLLMClient(cfg config.Config, debug bool) (llm.Client, error) {
@@ -88,65 +156,37 @@ func newLLMClient(cfg config.Config, debug bool) (llm.Client, error) {
 	return client, nil
 }
 
-func buildRequest(opts cliOptions) llm.ChatRequest {
-	cm := ctxmgr.New(ctxmgr.Options{
-		SystemPrompt: "You are a concise, helpful engineering assistant.",
-	})
-	cm.AddUser(opts.prompt)
-
-	req := llm.ChatRequest{
-		Model:       opts.cfg.Model,
-		Temperature: opts.cfg.Temperature,
-		Messages:    cm.Build(),
-	}
-	if opts.demoTool {
-		req.Tools = []llm.ToolSpec{{
-			Type: "function",
-			Function: llm.FunctionToolSpec{
-				Name:        "get_weather",
-				Description: "Only use when the user explicitly asks about weather (temperature, rain, wind). Do NOT use for traffic, news, or other city info.",
-				Parameters: map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"city": map[string]any{
-							"type":        "string",
-							"description": "City name, e.g. Shanghai",
-						},
-					},
-					"required": []string{"city"},
-				},
-			},
-		}}
-	}
-	return req
-}
-
-func exitOnRunError(cfg config.Config, res loop.RunResult, err error) {
+func reportRunError(cfg config.Config, res loop.AgentResult, tracePath string, err error) int {
 	elapsed := res.Duration.Round(10 * time.Millisecond)
+	traceSuffix := ""
+	if tracePath != "" {
+		traceSuffix = fmt.Sprintf(" trace=%s", tracePath)
+	}
+
 	switch {
 	case res.StopReason == loop.StopInterrupted || errors.Is(err, context.Canceled):
-		fmt.Fprintf(os.Stderr, "\n[interrupted] stopped cleanly after %d step(s) (%s)\n", res.Steps, elapsed)
-		os.Exit(130)
+		fmt.Fprintf(os.Stderr, "\n[interrupted] stopped cleanly after %d step(s) (%s)%s\n", res.Steps, elapsed, traceSuffix)
+		return 130
 	case res.StopReason == loop.StopTimeout || errors.Is(err, context.DeadlineExceeded):
-		fmt.Fprintf(os.Stderr, "\n[timeout] exceeded %s after %d step(s)\n", cfg.Timeout, res.Steps)
-		os.Exit(124)
+		fmt.Fprintf(os.Stderr, "\n[timeout] exceeded %s after %d step(s)%s\n", cfg.Timeout, res.Steps, traceSuffix)
+		return 124
 	case res.StopReason == loop.StopMaxSteps || errors.Is(err, loop.ErrMaxStepsReached):
-		fmt.Fprintf(os.Stderr, "\n[max_steps] reached limit %d (%s)\n", cfg.MaxSteps, elapsed)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "\n[max_steps] reached limit %d (%s)%s\n", cfg.MaxSteps, elapsed, traceSuffix)
+		return 1
 	default:
-		fmt.Fprintf(os.Stderr, "chat error (%s): %v\n", res.StopReason, err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "chat error (%s): %v%s\n", res.StopReason, err, traceSuffix)
+		return 1
 	}
 }
 
-func printResponse(res loop.RunResult, resp llm.ChatResponse) {
-	if resp.Message.Content != "" {
-		fmt.Println(resp.Message.Content)
-	}
-	for _, tc := range resp.Message.ToolCalls {
-		fmt.Printf("[tool_call] id=%s name=%s args=%s\n", tc.ID, tc.Function.Name, tc.Function.Arguments)
+func printResponse(res loop.AgentResult, tracePath string) {
+	if res.Response.Message.Content != "" {
+		fmt.Println(res.Response.Message.Content)
 	}
 	fmt.Printf("\n--- stop=%s steps=%d elapsed=%s finish=%s | tokens: prompt=%d completion=%d total=%d ---\n",
 		res.StopReason, res.Steps, res.Duration.Round(10*time.Millisecond),
-		resp.FinishReason, resp.Usage.PromptTokens, resp.Usage.CompletionTokens, resp.Usage.TotalTokens)
+		res.Response.FinishReason, res.TotalUsage.PromptTokens, res.TotalUsage.CompletionTokens, res.TotalUsage.TotalTokens)
+	if tracePath != "" {
+		fmt.Printf("trace: %s\n", tracePath)
+	}
 }
