@@ -9,7 +9,8 @@ import (
 
 const (
 	// DefaultMaxHistoryChars 是 Build 输出历史消息（不含 System Prompt）的默认字符预算。
-	DefaultMaxHistoryChars = 60000
+	// 240,000 字符约对应 60k~80k tokens，足以容纳多文件代码分析，避免过早滑窗淘汰破坏 Prompt Cache。
+	DefaultMaxHistoryChars = 240000
 )
 
 // Options 配置 ContextManager 的组装与裁剪边界。
@@ -58,16 +59,16 @@ func (m *Manager) SetSystemPrompt(prompt string) {
 	m.systemPrompt = strings.TrimSpace(prompt)
 }
 
-// AddUser 追加一条用户消息。
-func (m *Manager) AddUser(content string) {
+// AddUserMessage 追加一条用户消息。
+func (m *Manager) AddUserMessage(content string) {
 	m.history = append(m.history, llm.Message{
 		Role:    llm.RoleUser,
 		Content: content,
 	})
 }
 
-// AddAssistant 追加一条模型回复消息（可包含普通文本与 ToolCalls）。
-func (m *Manager) AddAssistant(msg llm.Message) {
+// AddAssistantMessage 追加一条模型回复消息（可包含普通文本与 ToolCalls）。
+func (m *Manager) AddAssistantMessage(msg llm.Message) {
 	cp := cloneMessage(msg)
 	cp.Role = llm.RoleAssistant
 	m.history = append(m.history, cp)

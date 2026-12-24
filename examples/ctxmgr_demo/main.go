@@ -43,8 +43,8 @@ func case1LargeMultilineLog() {
 		SystemPrompt:       "You are a concise Go engineering assistant.",
 		MaxToolOutputChars: 900, // 为了终端一眼看清，这里把上限调小到 900 字符
 	})
-	m.AddUser("帮我跑一下 go test 并定位失败原因")
-	m.AddAssistant(llm.Message{
+	m.AddUserMessage("帮我跑一下 go test 并定位失败原因")
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{{
 			ID:       "call_test_1",
 			Type:     "function",
@@ -104,8 +104,8 @@ func case3AtomicPairTrimming() {
 	})
 
 	// 第 1 轮（旧）：含 2 个并行工具调用，整组体积较大，应该整组被淘汰
-	m.AddUser("第1轮：读一下 a.go 和 b.go")
-	m.AddAssistant(llm.Message{
+	m.AddUserMessage("第1轮：读一下 a.go 和 b.go")
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{
 			{ID: "call_a", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
 			{ID: "call_b", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"b.go"}`}},
@@ -115,13 +115,13 @@ func case3AtomicPairTrimming() {
 	_ = m.AddToolResult("call_b", "read_file", strings.Repeat("b", 80))
 
 	// 第 2 轮（新）：含 1 个工具调用 + 最终回复，应该完整保留
-	m.AddAssistant(llm.Message{
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{
 			{ID: "call_c", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"c.go"}`}},
 		},
 	})
 	_ = m.AddToolResult("call_c", "read_file", "package c")
-	m.AddAssistant(llm.Message{Content: "c.go 读取完成"})
+	m.AddAssistantMessage(llm.Message{Content: "c.go 读取完成"})
 
 	fmt.Printf("History() 内部全量消息数: %d 条\n", len(m.History()))
 	built := m.Build()
@@ -158,8 +158,8 @@ func case4SafetyGuards() {
 	fmt.Printf("1. AddMessage(RoleSystem) 返回错误: %v\n", errSys)
 	fmt.Printf("2. AddToolResult(空ID)   返回错误: %v\n", errTool)
 
-	m.AddUser("旧消息")
-	m.AddUser("这是一条远远超过 10 个字符的最新用户消息")
+	m.AddUserMessage("旧消息")
+	m.AddUserMessage("这是一条远远超过 10 个字符的最新用户消息")
 	built := m.Build()
 	fmt.Printf("3. 极限预算(10字符)仍保留 %d 条: [0]=%s(%q), [1]=%s(%q)\n",
 		len(built), built[0].Role, built[0].Content, built[1].Role, built[1].Content)

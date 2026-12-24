@@ -66,7 +66,7 @@ func (r *agentRun) step(ctx context.Context, stepNum int) (bool, error) {
 	r.totalUsage.PromptTokens += resp.Usage.PromptTokens
 	r.totalUsage.CompletionTokens += resp.Usage.CompletionTokens
 	r.totalUsage.TotalTokens += resp.Usage.TotalTokens
-	r.ctxMgr.AddAssistant(resp.Message)
+	r.ctxMgr.AddAssistantMessage(resp.Message)
 
 	// 无工具调用：仅在非截断时自然结束；finish_reason == "length" 视为截断异常。
 	if len(resp.Message.ToolCalls) == 0 {

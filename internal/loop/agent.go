@@ -30,12 +30,12 @@ type AgentResult struct {
 
 // RunPrompt 以用户输入启动一次完整的多步 Agent 任务。
 // 每次调用都会创建全新的 ctxmgr.Manager，避免不同任务共享对话历史。
-func (a *Agent) RunPrompt(ctx context.Context, prompt string) (AgentResult, error) {
-	ctxOpts := a.resolveContextOptions("")
+func (agent *Agent) RunPrompt(ctx context.Context, prompt string) (AgentResult, error) {
+	ctxOpts := agent.resolveContextOptions("")
 	mgr := ctxmgr.New(ctxOpts)
-	mgr.AddUser(prompt)
+	mgr.AddUserMessage(prompt)
 
-	return a.executeRun(ctx, prompt, a.opts.Model, a.opts.Temperature, mgr, ctxOpts, nil)
+	return agent.executeRun(ctx, prompt, agent.opts.Model, agent.opts.Temperature, mgr, ctxOpts, nil)
 }
 
 // Run 兼容直接传入 ChatRequest 的调用方式，并接入 ctxmgr、工具分发与 Trace 日志。

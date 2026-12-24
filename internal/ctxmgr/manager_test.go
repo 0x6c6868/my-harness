@@ -12,9 +12,9 @@ func TestManager_SystemPromptProtectedDuringTrim(t *testing.T) {
 		SystemPrompt:    "You are a Go harness assistant.",
 		MaxHistoryChars: 40,
 	})
-	m.AddUser("first old message that should be trimmed away")
-	m.AddAssistant(llm.Message{Content: "first old assistant reply"})
-	m.AddUser("latest question")
+	m.AddUserMessage("first old message that should be trimmed away")
+	m.AddAssistantMessage(llm.Message{Content: "first old assistant reply"})
+	m.AddUserMessage("latest question")
 
 	built := m.Build()
 	if len(built) < 2 {
@@ -49,8 +49,8 @@ func TestManager_FullHistoryPreservedWhileBuildTruncatesToolOutput(t *testing.T)
 		MaxToolOutputChars: 500,
 		MaxHistoryChars:    10000,
 	})
-	m.AddUser("run test")
-	m.AddAssistant(llm.Message{
+	m.AddUserMessage("run test")
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{{
 			ID:       "call_1",
 			Type:     "function",
@@ -89,8 +89,8 @@ func TestManager_AtomicToolCallPairsNeverSplit(t *testing.T) {
 	})
 
 	// 第 1 轮：带 2 个并行工具调用的原子组（整组字符数较大，应整组被淘汰）。
-	m.AddUser("round 1")
-	m.AddAssistant(llm.Message{
+	m.AddUserMessage("round 1")
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{
 			{ID: "call_a", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
 			{ID: "call_b", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"b.go"}`}},
@@ -100,13 +100,13 @@ func TestManager_AtomicToolCallPairsNeverSplit(t *testing.T) {
 	_ = m.AddToolResult("call_b", "read_file", strings.Repeat("y", 80))
 
 	// 第 2 轮：最近的独立原子组（应在预算内完整保留）。
-	m.AddAssistant(llm.Message{
+	m.AddAssistantMessage(llm.Message{
 		ToolCalls: []llm.ToolCall{
 			{ID: "call_c", Type: "function", Function: llm.FunctionCall{Name: "read_file", Arguments: `{"path":"c.go"}`}},
 		},
 	})
 	_ = m.AddToolResult("call_c", "read_file", "short ok")
-	m.AddAssistant(llm.Message{Content: "done"})
+	m.AddAssistantMessage(llm.Message{Content: "done"})
 
 	built := m.Build()
 	// 检查所有 tool 消息前面必然紧跟包含其 ID 的 assistant(tool_calls)，绝无孤儿。
@@ -136,8 +136,8 @@ func TestManager_AlwaysKeepsAtLeastLatestGroup(t *testing.T) {
 		SystemPrompt:    "sys",
 		MaxHistoryChars: 10, // 极小预算，小于最新单条消息
 	})
-	m.AddUser("old")
-	m.AddUser("this latest message is definitely longer than ten chars")
+	m.AddUserMessage("old")
+	m.AddUserMessage("this latest message is definitely longer than ten chars")
 
 	built := m.Build()
 	if len(built) != 2 {

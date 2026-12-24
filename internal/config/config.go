@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-const deepSeekAPIKeyEnv = "MY_HARNESS_DEEPSEEK_API_KEY"
-
 // Config 保存单次 Agent 运行所需的全部配置。
 // Provider 用于区分协议实现（默认 "deepseek"，兼容 OpenAI 协议，后续可扩展 "anthropic" / "gemini" 等）。
 type Config struct {
@@ -54,17 +52,19 @@ func FromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("HARNESS_PROVIDER")); v != "" {
 		cfg.Provider = strings.ToLower(v)
 	}
-	// 按服务商配对地址和密钥，避免把实验密钥发给其他服务。HARNESS_* 可显式覆盖。
+	// 按服务商确定地址与密钥，优先级从左到右：显式 HARNESS_* > 服务商专属变量 > 默认地址（仅 deepseek）。
 	switch cfg.Provider {
 	case "deepseek":
-		cfg.BaseURL = firstNonEmpty(os.Getenv("DEEPSEEK_BASE_URL"), cfg.BaseURL)
-		cfg.APIKey = os.Getenv(deepSeekAPIKeyEnv)
+		cfg.BaseURL = firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), os.Getenv("DEEPSEEK_BASE_URL"), "https://api.deepseek.com/v1")
+		cfg.APIKey = firstNonEmpty(os.Getenv("HARNESS_API_KEY"), os.Getenv("MY_HARNESS_DEEPSEEK_API_KEY"))
 	case "openai":
-		cfg.BaseURL = os.Getenv("OPENAI_BASE_URL")
-		cfg.APIKey = os.Getenv("OPENAI_API_KEY")
+		cfg.BaseURL = firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), os.Getenv("OPENAI_BASE_URL"))
+		cfg.APIKey = firstNonEmpty(os.Getenv("HARNESS_API_KEY"), os.Getenv("OPENAI_API_KEY"))
+	default:
+		cfg.BaseURL = strings.TrimSpace(os.Getenv("HARNESS_BASE_URL"))
+		cfg.APIKey = strings.TrimSpace(os.Getenv("HARNESS_API_KEY"))
 	}
-	cfg.BaseURL = strings.TrimRight(firstNonEmpty(os.Getenv("HARNESS_BASE_URL"), cfg.BaseURL), "/")
-	cfg.APIKey = firstNonEmpty(os.Getenv("HARNESS_API_KEY"), cfg.APIKey)
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	if v := strings.TrimSpace(os.Getenv("HARNESS_MODEL")); v != "" {
 		cfg.Model = v
 	}
@@ -106,7 +106,7 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.APIKey) == "" {
 		switch c.Provider {
 		case "deepseek":
-			return errors.New("config: api_key is required (set " + deepSeekAPIKeyEnv + " or HARNESS_API_KEY)")
+			return errors.New("config: api_key is required (set MY_HARNESS_DEEPSEEK_API_KEY or HARNESS_API_KEY)")
 		case "openai":
 			return errors.New("config: api_key is required (set OPENAI_API_KEY or HARNESS_API_KEY)")
 		}
