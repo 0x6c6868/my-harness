@@ -31,17 +31,19 @@ func NewRunShellTool(workDir string) *RunShellTool {
 func (t *RunShellTool) Definition() Definition {
 	return Definition{
 		Name:        "run_shell",
-		Description: "Execute a shell command via 'sh -c' in the working directory. Captures exit_code, stdout, and stderr. Timeout defaults to 30s (max 120s).",
+		Description: "Execute a non-interactive shell command via 'sh -c' in the configured working directory. Do not run interactive programs (e.g. vim, top, commands waiting for stdin). Prefer read_file/write_file for normal file reads and edits. Captures exit_code and non-empty stdout/stderr. Timeout defaults to 30s (valid range: 1-120s).",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{
 					"type":        "string",
-					"description": "Shell command to execute.",
+					"description": "Non-empty shell command to execute (e.g. \"go test ./...\").",
 				},
 				"timeout_sec": map[string]any{
 					"type":        "integer",
-					"description": "Optional timeout in seconds (default 30, max 120).",
+					"minimum":     1,
+					"maximum":     maxShellTimeoutSec,
+					"description": "Optional timeout in seconds (1-120, default 30).",
 				},
 			},
 			"required": []string{"command"},
@@ -61,13 +63,16 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 
 	var args runShellArgs
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
-		return "", fmt.Errorf("invalid arguments: %w", err)
+		return "", fmt.Errorf("invalid arguments for run_shell: %w. Expected JSON object with required \"command\" (non-empty string) and optional \"timeout_sec\" (int 1-%d)", err, maxShellTimeoutSec)
 	}
 	if strings.TrimSpace(args.Command) == "" {
-		return "", fmt.Errorf("command is required")
+		return "", fmt.Errorf("command is required for run_shell. Pass a non-empty shell command string (e.g. \"go test ./...\")")
 	}
 
-	timeout := t.resolveTimeout(args.TimeoutSec)
+	timeout, err := t.resolveTimeout(args.TimeoutSec)
+	if err != nil {
+		return "", err
+	}
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -99,8 +104,8 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 	}
 
 	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
-		out := formatShellOutput(-1, stdout.String(), stderr.String(),
-			fmt.Sprintf("command timed out after %s", timeout))
+		note := fmt.Sprintf("command timed out after %s; check for interactive prompts/hanging processes, split the command, or retry with a larger timeout_sec (up to %ds)", timeout, maxShellTimeoutSec)
+		out := formatShellOutput(-1, stdout.String(), stderr.String(), note)
 		return out, fmt.Errorf("command timed out after %s", timeout)
 	}
 
@@ -108,7 +113,8 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
 			code := exitErr.ExitCode()
-			out := formatShellOutput(code, stdout.String(), stderr.String(), "")
+			note := shellExitHint(code, stderr.String())
+			out := formatShellOutput(code, stdout.String(), stderr.String(), note)
 			return out, fmt.Errorf("command exited with code %d", code)
 		}
 		out := formatShellOutput(-1, stdout.String(), stderr.String(), runErr.Error())
@@ -118,18 +124,31 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 	return formatShellOutput(0, stdout.String(), stderr.String(), ""), nil
 }
 
-func (t *RunShellTool) resolveTimeout(timeoutSec *int) time.Duration {
-	if timeoutSec != nil && *timeoutSec > 0 {
+func (t *RunShellTool) resolveTimeout(timeoutSec *int) (time.Duration, error) {
+	if timeoutSec != nil {
 		sec := *timeoutSec
-		if sec > maxShellTimeoutSec {
-			sec = maxShellTimeoutSec
+		if sec < 1 || sec > maxShellTimeoutSec {
+			return 0, fmt.Errorf("timeout_sec must be between 1 and %d seconds, got %d. Retry with a value in 1..%d or omit it for the %ds default", maxShellTimeoutSec, sec, maxShellTimeoutSec, defaultShellTimeoutSec)
 		}
-		return time.Duration(sec) * time.Second
+		return time.Duration(sec) * time.Second, nil
 	}
 	if t.defaultTimeout > 0 {
-		return t.defaultTimeout
+		return t.defaultTimeout, nil
 	}
-	return defaultShellTimeoutSec * time.Second
+	return defaultShellTimeoutSec * time.Second, nil
+}
+
+func shellExitHint(code int, stderr string) string {
+	switch code {
+	case 127:
+		return "command not found (exit 127); verify the binary name or PATH before retrying"
+	case 126:
+		return "permission denied or command not executable (exit 126); check permissions and do not blindly retry"
+	}
+	if strings.Contains(strings.ToLower(stderr), "permission denied") {
+		return "permission denied; check file/command permissions or inform the user"
+	}
+	return ""
 }
 
 func formatShellOutput(exitCode int, stdout, stderr, note string) string {
@@ -138,15 +157,19 @@ func formatShellOutput(exitCode int, stdout, stderr, note string) string {
 		fmt.Fprintf(&b, "status: %s\n", note)
 	}
 	fmt.Fprintf(&b, "exit_code: %d\n", exitCode)
-	b.WriteString("stdout:\n")
+	if stdout == "" && stderr == "" {
+		b.WriteString("(no output)")
+		return b.String()
+	}
 	if stdout != "" {
+		b.WriteString("stdout:\n")
 		b.WriteString(stdout)
 		if !strings.HasSuffix(stdout, "\n") {
 			b.WriteByte('\n')
 		}
 	}
-	b.WriteString("stderr:\n")
 	if stderr != "" {
+		b.WriteString("stderr:\n")
 		b.WriteString(stderr)
 		if !strings.HasSuffix(stderr, "\n") {
 			b.WriteByte('\n')

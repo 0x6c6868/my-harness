@@ -36,37 +36,42 @@ func TestReadFileFullAndPagination(t *testing.T) {
 
 	tool := NewReadFileTool(dir)
 
-	// 1. 不传分页参数时读取全文。
+	// 1. 不传分页参数时读取全文，带总行数与行号。
 	full, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"sample.txt"}`))
 	if err != nil {
 		t.Fatalf("full read err: %v", err)
 	}
-	if full != content {
-		t.Fatalf("full read = %q, want %q", full, content)
+	wantFull := "[file: sample.txt | lines 1-5 of 5]\n1: line1\n2: line2\n3: line3\n4: line4\n5: line5"
+	if full != wantFull {
+		t.Fatalf("full read = %q, want %q", full, wantFull)
 	}
 
-	// 2. 按 offset_line + limit_lines 分页读取并标注行范围与总行数。
+	// 2. 按 offset_line + limit_lines 分页读取并标注行范围、行号与总行数。
 	paged, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"sample.txt","offset_line":2,"limit_lines":2}`))
 	if err != nil {
 		t.Fatalf("paged read err: %v", err)
 	}
-	wantPaged := "[file: sample.txt | lines 2-3 of 5]\nline2\nline3"
+	wantPaged := "[file: sample.txt | lines 2-3 of 5]\n2: line2\n3: line3"
 	if paged != wantPaged {
 		t.Fatalf("paged = %q, want %q", paged, wantPaged)
 	}
 
-	// 3. offset 超出总行数时返回清晰提示。
-	beyond, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"sample.txt","offset_line":10}`))
-	if err != nil {
-		t.Fatalf("beyond read err: %v", err)
-	}
-	if !strings.Contains(beyond, "exceeds total_lines=5") {
-		t.Fatalf("unexpected beyond output: %q", beyond)
+	// 3. offset 超出总行数时返回可引导纠偏的错误。
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"sample.txt","offset_line":10}`)); err == nil || !strings.Contains(err.Error(), "exceeds total_lines=5") {
+		t.Fatalf("expected actionable out-of-range error, got: %v", err)
 	}
 
-	// 4. 文件不存在时返回错误。
-	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"missing.txt"}`)); err == nil {
-		t.Fatal("expected error for missing file")
+	// 4. 文件不存在时返回含完整路径与排查提示的错误。
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"missing.txt"}`)); err == nil || !strings.Contains(err.Error(), "not found") || !strings.Contains(err.Error(), "run_shell") {
+		t.Fatalf("expected actionable not-found error, got: %v", err)
+	}
+
+	// 5. 传入目录时提示改用 run_shell。
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"subdir"}`)); err == nil || !strings.Contains(err.Error(), "directory") || !strings.Contains(err.Error(), "run_shell") {
+		t.Fatalf("expected actionable directory error, got: %v", err)
 	}
 }
 
@@ -84,7 +89,7 @@ func TestWriteFileAutoCreateParentDirs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("write_file err: %v", err)
 	}
-	wantConfirm := fmt.Sprintf("wrote %d bytes to nested/deep/demo.go", len(payload))
+	wantConfirm := fmt.Sprintf("wrote %d bytes (3 lines) to nested/deep/demo.go", len(payload))
 	if out != wantConfirm {
 		t.Fatalf("confirm = %q, want %q", out, wantConfirm)
 	}
@@ -101,8 +106,13 @@ func TestWriteFileAutoCreateParentDirs(t *testing.T) {
 	}
 
 	// 缺少 content 字段应报错。
-	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"a.txt"}`)); err == nil {
-		t.Fatal("expected error when content is missing")
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"a.txt"}`)); err == nil || !strings.Contains(err.Error(), "content is required") {
+		t.Fatalf("expected error when content is missing, got: %v", err)
+	}
+
+	// 目标是已有目录时应返回清晰纠偏提示。
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"nested/deep","content":"x"}`)); err == nil || !strings.Contains(err.Error(), "existing directory") {
+		t.Fatalf("expected directory target error, got: %v", err)
 	}
 }
 
@@ -119,13 +129,36 @@ func TestRunShellStdoutStderrAndNonZeroExit(t *testing.T) {
 		t.Fatalf("unexpected output: %q", out)
 	}
 
-	// 2. 非零退出码：同时返回结构化输出（含 exit_code/stdout/stderr）与非空 error。
+	// 2. 只有 stdout 时省略空 stderr 段，减少噪音。
+	cleanOut, err := tool.Execute(t.Context(), json.RawMessage(`{"command":"echo only_stdout"}`))
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if strings.Contains(cleanOut, "stderr:") {
+		t.Fatalf("expected empty stderr section to be omitted, got: %q", cleanOut)
+	}
+
+	// 3. 非零退出码：同时返回结构化输出（含 exit_code/stdout/stderr）与非空 error。
 	out, err = tool.Execute(t.Context(), json.RawMessage(`{"command":"echo partial_out; echo boom_err >&2; exit 7"}`))
 	if err == nil {
 		t.Fatal("expected error for non-zero exit code")
 	}
 	if !strings.Contains(out, "exit_code: 7") || !strings.Contains(out, "partial_out") || !strings.Contains(out, "boom_err") {
 		t.Fatalf("non-zero output missing details: %q", out)
+	}
+
+	// 4. 非法 timeout_sec（<=0 或 >120）应明确报错，不再静默忽略。
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"command":"echo hi","timeout_sec":0}`)); err == nil || !strings.Contains(err.Error(), "between 1 and 120") {
+		t.Fatalf("expected timeout_sec=0 validation error, got: %v", err)
+	}
+	if _, err := tool.Execute(t.Context(), json.RawMessage(`{"command":"echo hi","timeout_sec":500}`)); err == nil || !strings.Contains(err.Error(), "between 1 and 120") {
+		t.Fatalf("expected timeout_sec=500 validation error, got: %v", err)
+	}
+
+	// 5. 命令不存在（127）应附带自纠偏提示。
+	notFoundOut, err := tool.Execute(t.Context(), json.RawMessage(`{"command":"definitely_no_such_cmd_xyz"}`))
+	if err == nil || !strings.Contains(notFoundOut, "command not found") {
+		t.Fatalf("expected exit 127 hint, out=%q err=%v", notFoundOut, err)
 	}
 }
 

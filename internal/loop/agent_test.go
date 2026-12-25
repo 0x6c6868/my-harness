@@ -143,7 +143,7 @@ func TestAgentMultiStepToolLoopAndTrace(t *testing.T) {
 			if req.Messages[3].ToolCallID != "call_write" || !strings.Contains(req.Messages[3].Content, "wrote 13 bytes") {
 				t.Fatalf("unexpected tool msg 1: %+v", req.Messages[3])
 			}
-			if req.Messages[4].ToolCallID != "call_read" || req.Messages[4].Content != "hello harness" {
+			if req.Messages[4].ToolCallID != "call_read" || !strings.Contains(req.Messages[4].Content, "1: hello harness") {
 				t.Fatalf("unexpected tool msg 2: %+v", req.Messages[4])
 			}
 			return llm.ChatResponse{
@@ -281,7 +281,7 @@ func TestAgentToolErrorSelfHealingAndValidation(t *testing.T) {
 			}, nil
 		case 3:
 			last := req.Messages[len(req.Messages)-1]
-			if last.Content != "APP_MODE=ok" {
+			if !strings.Contains(last.Content, "1: APP_MODE=ok") {
 				t.Fatalf("recovered tool output = %q, want APP_MODE=ok", last.Content)
 			}
 			return llm.ChatResponse{
