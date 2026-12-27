@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -20,12 +21,18 @@ type Config struct {
 	Timeout     time.Duration
 	WorkDir     string
 	TraceFile   string
+	SessionDir  string
 }
 
 // Default 返回一组安全、可直接用于本地开发的默认配置（默认指向 DeepSeek，不含密钥）。
 func Default() Config {
 	wd, _ := os.Getwd()
+	var sessions string
+	if home, err := os.UserHomeDir(); err == nil {
+		sessions = filepath.Join(home, ".my-harness", "sessions")
+	}
 	return Config{
+		SessionDir:  sessions,
 		Provider:    "deepseek",
 		BaseURL:     "https://api.deepseek.com/v1",
 		Model:       "deepseek-chat",
@@ -47,6 +54,7 @@ func Default() Config {
 //   - HARNESS_TIMEOUT (默认 2m，支持 Go duration 如 30s / 2m)
 //   - HARNESS_WORKDIR
 //   - HARNESS_TRACE_FILE
+//   - HARNESS_SESSION_DIR
 func FromEnv() Config {
 	cfg := Default()
 	if v := strings.TrimSpace(os.Getenv("HARNESS_PROVIDER")); v != "" {
@@ -89,6 +97,7 @@ func FromEnv() Config {
 	if v := strings.TrimSpace(os.Getenv("HARNESS_TRACE_FILE")); v != "" {
 		cfg.TraceFile = v
 	}
+	cfg.SessionDir = firstNonEmpty(os.Getenv("HARNESS_SESSION_DIR"), cfg.SessionDir)
 	return cfg
 }
 

@@ -1,0 +1,95 @@
+package session
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/0x6c6868/my-harness/internal/loop"
+)
+
+type Store struct{ Dir string }
+
+var validID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+func (store Store) check(id string) error {
+	if !validID.MatchString(id) {
+		return fmt.Errorf("invalid session ID %q", id)
+	}
+	if strings.TrimSpace(store.Dir) == "" {
+		return fmt.Errorf("session directory is required")
+	}
+	return nil
+}
+
+func (s *Session) validate(id string) error {
+	if s.Version != version || s.ID != id {
+		return fmt.Errorf("session %q: unexpected version %d or ID %q", id, s.Version, s.ID)
+	}
+	if err := s.validateHistory(); err != nil {
+		return err
+	}
+	if s.TurnCount < 1 || len(s.Turns) != s.TurnCount || s.Turns[s.TurnCount-1].Status != s.Status || (s.Status != loop.StopCompleted && s.Status != loop.StopMaxSteps) {
+		return fmt.Errorf("invalid session turns or status")
+	}
+	if strings.TrimSpace(s.Model) == "" || !filepath.IsAbs(s.WorkDir) {
+		return fmt.Errorf("invalid session model or workdir")
+	}
+	return nil
+}
+
+func (store Store) Load(id string) (*Session, error) {
+	if err := store.check(id); err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(store.Dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	data, err := root.ReadFile(id + ".json")
+	if err != nil {
+		return nil, err
+	}
+	var s Session
+	if err = json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("session %q: invalid JSON: %w", id, err)
+	}
+	if err = s.validate(id); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (store Store) save(s *Session) error {
+	if err := store.check(s.ID); err != nil {
+		return err
+	}
+	if err := s.validate(s.ID); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(store.Dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(store.Dir, ".session-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	if err = enc.Encode(s); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), filepath.Join(store.Dir, s.ID+".json"))
+}

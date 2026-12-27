@@ -15,6 +15,7 @@ import (
 	"github.com/0x6c6868/my-harness/internal/config"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
+	"github.com/0x6c6868/my-harness/internal/session"
 	"github.com/0x6c6868/my-harness/internal/tools"
 	"github.com/0x6c6868/my-harness/internal/trace"
 )
@@ -25,9 +26,11 @@ Use tools to inspect files, make edits, and verify results with commands or test
 When a tool returns an error, read the error carefully and try to recover.`
 
 type cliOptions struct {
-	cfg    config.Config
-	prompt string
-	debug  bool
+	cfg                          config.Config
+	prompt                       string
+	debug                        bool
+	sessionID                    string
+	resume, modelSet, workDirSet bool
 }
 
 func main() {
@@ -35,11 +38,46 @@ func main() {
 }
 
 func run() int {
-	opts, ok := parseCLI()
+	return runCLI(context.Background(), os.Args[1:])
+}
+
+func runCLI(ctx context.Context, args []string) int {
+	opts, ok := parseCLI(args)
 	if !ok {
 		return 2
 	}
 
+	store := session.Store{Dir: opts.cfg.SessionDir}
+	var sess *session.Session
+	if opts.resume {
+		loaded, err := store.Load(opts.sessionID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load session %q: %v\n", opts.sessionID, err)
+			return 1
+		}
+		sess = loaded
+		if !opts.modelSet {
+			opts.cfg.Model = sess.Model
+		}
+		if !opts.workDirSet {
+			opts.cfg.WorkDir = sess.WorkDir
+		}
+	} else {
+		sess = session.New(opts.prompt, defaultSystemPrompt)
+	}
+	if err := opts.cfg.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		return 2
+	}
+	if strings.TrimSpace(opts.cfg.SessionDir) == "" {
+		fmt.Fprintln(os.Stderr, "configuration error: session directory is required")
+		return 2
+	}
+	mgr, err := sess.Context()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "restore session: %v\n", err)
+		return 1
+	}
 	workDir, err := resolveWorkDir(opts.cfg.WorkDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid workdir: %v\n", err)
@@ -79,45 +117,70 @@ func run() int {
 		Timeout:      opts.cfg.Timeout,
 		Model:        opts.cfg.Model,
 		Temperature:  opts.cfg.Temperature,
-		SystemPrompt: defaultSystemPrompt,
+		SystemPrompt: sess.SystemPrompt,
 		WorkDir:      opts.cfg.WorkDir,
 		Tools:        registry,
 		Trace:        tracer,
 	})
 
 	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	result, err := agent.RunPrompt(sigCtx, opts.prompt)
+	sess.Model, sess.WorkDir, sess.Tools = opts.cfg.Model, opts.cfg.WorkDir, registry.Names()
+	result, err := agent.RunTurn(sigCtx, mgr, opts.prompt)
+	saved, saveErr := store.SaveTurn(sess, result, err)
+	if saveErr != nil {
+		fmt.Fprintf(os.Stderr, "save session: %v\n", saveErr)
+	}
+	if saved && err != nil {
+		fmt.Fprintln(os.Stderr, "session:", sess.ID)
+	}
 	if err != nil {
 		return reportRunError(opts.cfg, result, tracePath, err)
 	}
 
 	printResponse(result, tracePath)
+	if !saved {
+		return 1
+	}
+	fmt.Println("session:", sess.ID)
 	return 0
 }
 
-func parseCLI() (cliOptions, bool) {
+func parseCLI(args []string) (cliOptions, bool) {
 	cfg := config.FromEnv()
 	var opts cliOptions
+	fs := flag.NewFlagSet("harness", flag.ExitOnError)
+	fs.StringVar(&opts.sessionID, "session", "", "resume a saved session by ID")
+	fs.StringVar(&cfg.SessionDir, "session-dir", cfg.SessionDir, "session directory (overrides HARNESS_SESSION_DIR)")
 
-	flag.BoolVar(&opts.debug, "debug", false, "print formatted HTTP request and raw response JSON to stderr")
-	flag.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
-	flag.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
-	flag.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
-	flag.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "overall run timeout, e.g. 30s, 2m (overrides HARNESS_TIMEOUT)")
-	flag.StringVar(&cfg.WorkDir, "workdir", cfg.WorkDir, "working directory for tools (overrides HARNESS_WORKDIR)")
-	flag.StringVar(&cfg.TraceFile, "trace", cfg.TraceFile, "JSONL trace file path or directory (overrides HARNESS_TRACE_FILE)")
-	flag.Parse()
-
-	opts.prompt = strings.TrimSpace(strings.Join(flag.Args(), " "))
-	if opts.prompt == "" {
-		fmt.Fprintln(os.Stderr, "Usage: harness [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--timeout D] <prompt>")
+	fs.BoolVar(&opts.debug, "debug", false, "print formatted HTTP request and raw response JSON to stderr")
+	fs.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
+	fs.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
+	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
+	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "overall run timeout, e.g. 30s, 2m (overrides HARNESS_TIMEOUT)")
+	fs.StringVar(&cfg.WorkDir, "workdir", cfg.WorkDir, "working directory for tools (overrides HARNESS_WORKDIR)")
+	fs.StringVar(&cfg.TraceFile, "trace", cfg.TraceFile, "JSONL trace file path or directory (overrides HARNESS_TRACE_FILE)")
+	if err := fs.Parse(args); err != nil {
 		return opts, false
 	}
-	if err := cfg.Validate(); err != nil {
-		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+	opts.modelSet = strings.TrimSpace(os.Getenv("HARNESS_MODEL")) != ""
+	opts.workDirSet = strings.TrimSpace(os.Getenv("HARNESS_WORKDIR")) != ""
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "model":
+			opts.modelSet = true
+		case "workdir":
+			opts.workDirSet = true
+		case "session":
+			opts.resume = true
+		}
+	})
+
+	opts.prompt = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if opts.prompt == "" {
+		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--timeout D] <prompt>")
 		return opts, false
 	}
 	opts.cfg = cfg

@@ -31,8 +31,12 @@ type AgentResult struct {
 // RunPrompt 以用户输入启动一次完整的多步 Agent 任务。
 // 每次调用都会创建全新的 ctxmgr.Manager，避免不同任务共享对话历史。
 func (agent *Agent) RunPrompt(ctx context.Context, prompt string) (AgentResult, error) {
+	return agent.RunTurn(ctx, ctxmgr.New(agent.resolveContextOptions("")), prompt)
+}
+
+// RunTurn 在调用方提供的历史上追加并执行一轮。
+func (agent *Agent) RunTurn(ctx context.Context, mgr *ctxmgr.Manager, prompt string) (AgentResult, error) {
 	ctxOpts := agent.resolveContextOptions("")
-	mgr := ctxmgr.New(ctxOpts)
 	mgr.AddUserMessage(prompt)
 
 	return agent.executeRun(ctx, prompt, agent.opts.Model, agent.opts.Temperature, mgr, ctxOpts, nil)
