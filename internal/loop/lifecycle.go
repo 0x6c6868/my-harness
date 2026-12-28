@@ -41,15 +41,17 @@ type RunResult struct {
 
 // Options 控制单次运行的生命周期边界与依赖装配。
 type Options struct {
-	MaxSteps     int
-	Timeout      time.Duration
-	Model        string
-	Temperature  float64
-	SystemPrompt string
-	WorkDir      string
-	Tools        *tools.Registry
-	Context      ctxmgr.Options
-	Trace        *trace.Writer
+	MaxSteps         int
+	MaxContextTokens int
+	CompactThreshold float64
+	Timeout          time.Duration
+	Model            string
+	Temperature      float64
+	SystemPrompt     string
+	WorkDir          string
+	Tools            *tools.Registry
+	Context          ctxmgr.Options
+	Trace            *trace.Writer
 }
 
 // RunWithLifecycle 在明确的最大步数、超时与外部取消（如 Ctrl+C）守卫下执行多步循环。

@@ -2,8 +2,10 @@ package loop
 
 import (
 	"context"
+	"math"
 	"strings"
 
+	"github.com/0x6c6868/my-harness/internal/config"
 	"github.com/0x6c6868/my-harness/internal/ctxmgr"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/trace"
@@ -16,6 +18,12 @@ type Agent struct {
 }
 
 func NewAgent(client llm.Client, opts Options) *Agent {
+	if opts.MaxContextTokens <= 0 {
+		opts.MaxContextTokens = config.DefaultMaxContextTokens
+	}
+	if !(opts.CompactThreshold > 0 && opts.CompactThreshold <= 1) {
+		opts.CompactThreshold = config.DefaultCompactThreshold
+	}
 	return &Agent{client: client, opts: opts}
 }
 
@@ -25,6 +33,7 @@ type AgentResult struct {
 	Response   llm.ChatResponse
 	TotalUsage llm.Usage
 	History    []llm.Message
+	Compaction ctxmgr.CompactionState
 	RunID      string
 }
 
@@ -50,8 +59,8 @@ func (a *Agent) Run(ctx context.Context, req llm.ChatRequest) (AgentResult, erro
 
 	for _, msg := range req.Messages {
 		if msg.Role == llm.RoleSystem {
-			if s := strings.TrimSpace(msg.Content); s != "" {
-				systemParts = append(systemParts, s)
+			if strings.TrimSpace(msg.Content) != "" {
+				systemParts = append(systemParts, msg.Content)
 			}
 			continue
 		}
@@ -101,15 +110,17 @@ func (a *Agent) executeRun(
 	}
 
 	run := &agentRun{
-		runID:         runID,
-		client:        a.client,
-		model:         model,
-		temperature:   temperature,
-		ctxMgr:        mgr,
-		tools:         a.opts.Tools,
-		fallbackTools: fallbackTools,
-		tracer:        a.opts.Trace,
-		maxToolChars:  maxToolChars,
+		runID:            runID,
+		client:           a.client,
+		model:            model,
+		temperature:      temperature,
+		ctxMgr:           mgr,
+		tools:            a.opts.Tools,
+		fallbackTools:    fallbackTools,
+		tracer:           a.opts.Trace,
+		maxToolChars:     maxToolChars,
+		maxContextTokens: a.opts.MaxContextTokens,
+		thresholdTokens:  int(math.Ceil(float64(a.opts.MaxContextTokens) * a.opts.CompactThreshold)),
 	}
 
 	_ = run.tracer.Write(trace.Event{
@@ -147,6 +158,7 @@ func (a *Agent) executeRun(
 		Response:   run.response,
 		TotalUsage: run.totalUsage,
 		History:    mgr.History(),
+		Compaction: mgr.Compaction(),
 		RunID:      runID,
 	}, err
 }

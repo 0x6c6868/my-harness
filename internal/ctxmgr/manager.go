@@ -31,9 +31,11 @@ type Options struct {
 //  2. 内部保留全量原始历史（供 Trace/审计/后续 Compaction 使用），Build 输出裁剪与截断后的视图；
 //  3. 历史裁剪以不可拆分的「原子组」为单位，确保 assistant(tool_calls) 与对应 tool 结果成对出现。
 type Manager struct {
-	systemPrompt string
-	history      []llm.Message
-	opts         Options
+	systemPrompt   string
+	history        []llm.Message
+	summary        string
+	compactedCount int // 已摘要的原始消息数，始终落在原子组边界。
+	opts           Options
 }
 
 func New(opts Options) *Manager {
@@ -44,7 +46,7 @@ func New(opts Options) *Manager {
 		opts.MaxToolOutputChars = DefaultMaxToolOutputChars
 	}
 	return &Manager{
-		systemPrompt: strings.TrimSpace(opts.SystemPrompt),
+		systemPrompt: opts.SystemPrompt,
 		opts:         opts,
 	}
 }
@@ -56,7 +58,7 @@ func (m *Manager) SystemPrompt() string {
 
 // SetSystemPrompt 更新独立的系统提示词，不影响已有历史消息。
 func (m *Manager) SetSystemPrompt(prompt string) {
-	m.systemPrompt = strings.TrimSpace(prompt)
+	m.systemPrompt = prompt
 }
 
 // AddUserMessage 追加一条用户消息。
@@ -112,18 +114,21 @@ func (m *Manager) History() []llm.Message {
 	return out
 }
 
-// Build 组装本次发给大模型的消息切片：
-//   - System Prompt 始终位于最前（若非空）；
-//   - 超长工具输出按配置截断为结构化 XML 视图；
-//   - 超出历史预算时按「原子组」从旧到新整组淘汰，至少保留最新 1 组。
+// Build 依次拼接原始 System Prompt、可选的滚动摘要和按原子组滑窗的未压缩历史。
 func (m *Manager) Build() []llm.Message {
+	groups := splitAtomicGroups(m.truncated(m.history[m.compactedCount:]))
+	return assemble(m.systemPrompt, m.summary, selectRecentGroups(groups, m.opts.MaxHistoryChars))
+}
+
+// truncated 让摘要输入和主请求遵循相同的工具输出上限，不修改原始历史。
+func (m *Manager) truncated(history []llm.Message) []llm.Message {
 	truncOpts := TruncateOptions{
 		MaxChars: m.opts.MaxToolOutputChars,
 		Keywords: m.opts.TruncateKeywords,
 	}
 
-	viewHistory := make([]llm.Message, len(m.history))
-	for i, msg := range m.history {
+	viewHistory := make([]llm.Message, len(history))
+	for i, msg := range history {
 		cp := cloneMessage(msg)
 		if cp.Role == llm.RoleTool {
 			cp.Content = TruncateToolOutput(cp.Content, truncOpts)
@@ -131,25 +136,29 @@ func (m *Manager) Build() []llm.Message {
 		viewHistory[i] = cp
 	}
 
-	groups := splitAtomicGroups(viewHistory)
-	selectedGroups := selectRecentGroups(groups, m.opts.MaxHistoryChars)
+	return viewHistory
+}
 
+func assemble(system, summary string, groups [][]llm.Message) []llm.Message {
 	totalMsgs := 0
-	for _, g := range selectedGroups {
+	for _, g := range groups {
 		totalMsgs += len(g)
 	}
-	if m.systemPrompt != "" {
-		totalMsgs++
+	result := make([]llm.Message, 0, totalMsgs+3)
+	if system != "" {
+		result = append(result, llm.Message{Role: llm.RoleSystem, Content: system})
 	}
-
-	result := make([]llm.Message, 0, totalMsgs)
-	if m.systemPrompt != "" {
+	if summary != "" {
 		result = append(result, llm.Message{
-			Role:    llm.RoleSystem,
-			Content: m.systemPrompt,
+			Role:    llm.RoleUser,
+			Content: "<conversation_summary>\n" + summary + "\n</conversation_summary>",
 		})
+		// 以滑窗后的实际首条消息为准，避免连续 user；确认消息不进入原始历史。
+		if len(groups) > 0 && groups[0][0].Role == llm.RoleUser {
+			result = append(result, llm.Message{Role: llm.RoleAssistant, Content: "已了解历史摘要。"})
+		}
 	}
-	for _, g := range selectedGroups {
+	for _, g := range groups {
 		result = append(result, g...)
 	}
 	return result

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -147,6 +149,48 @@ func TestOpenAIClientAPIError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "401") || !strings.Contains(err.Error(), "Incorrect API key") {
 		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestContextLengthExceeded(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{400, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too many tokens"}}`, true},
+		{422, `{"error":{"type":"context_length_exceeded","code":null}}`, true},
+		{400, `{"error":{"message":"This model's maximum context length is 128000 tokens. However, you requested 140000 tokens."}}`, true},
+		{400, `{"error":{"message":"invalid tool_call_id","code":123}}`, false},
+		{413, "payload too large", false},
+		{401, "context_length_exceeded", false},
+		{403, "context_length_exceeded", false},
+		{429, "context_length_exceeded", false},
+		{503, "context_length_exceeded", false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		client, err := NewOpenAIClient(srv.URL, "test", srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Chat(t.Context(), ChatRequest{})
+		srv.Close()
+		var api *APIError
+		if !errors.As(err, &api) || api.StatusCode != tc.status || IsContextLengthExceeded(fmt.Errorf("wrapped: %w", err)) != tc.want {
+			t.Fatalf("status=%d body=%s err=%v", tc.status, tc.body, err)
+		}
+		if api.Message == "too many tokens" && (api.Code != "context_length_exceeded" || api.Type != "invalid_request_error") {
+			t.Fatalf("lost API fields: %+v", api)
+		}
+		if api.Message == "invalid tool_call_id" && api.Code != "123" {
+			t.Fatal(api)
+		}
+	}
+	if IsContextLengthExceeded(nil) || IsContextLengthExceeded(errors.New("context_length_exceeded")) {
+		t.Fatal("unstructured errors must not trigger compaction")
 	}
 }
 

@@ -15,6 +15,8 @@ import (
 
 const maxResponseBytes = 10 << 20 // 10 MiB
 
+var ErrNoChoices = errors.New("llm: response contains no choices")
+
 // OpenAIClient 使用 Go 标准库实现 OpenAI Chat Completions 兼容协议（默认用于 DeepSeek，也兼容 OpenAI / Gemini 兼容端点等）。
 type OpenAIClient struct {
 	baseURL    string
@@ -107,21 +109,27 @@ func (c *OpenAIClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse,
 	var parsed openAIResponse
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		_ = json.Unmarshal(body, &parsed)
-		if parsed.Error != nil && parsed.Error.Message != "" {
-			return ChatResponse{}, fmt.Errorf("llm: api error (status %d): %s", httpResp.StatusCode, parsed.Error.Message)
+		apiErr := &APIError{StatusCode: httpResp.StatusCode}
+		if e := parsed.Error; e != nil {
+			apiErr.Type, apiErr.Message = e.Type, e.Message
+			if e.Code != nil {
+				apiErr.Code = fmt.Sprint(e.Code)
+			}
 		}
-		snippet := strings.TrimSpace(string(body))
-		if len(snippet) > 300 {
-			snippet = snippet[:300] + "..."
+		if apiErr.Message == "" {
+			apiErr.Message = strings.TrimSpace(string(body))
+			if len(apiErr.Message) > 300 {
+				apiErr.Message = apiErr.Message[:300] + "..."
+			}
 		}
-		return ChatResponse{}, fmt.Errorf("llm: unexpected status %d: %s", httpResp.StatusCode, snippet)
+		return ChatResponse{Usage: parsed.Usage}, apiErr
 	}
 
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return ChatResponse{}, fmt.Errorf("llm: decode response: %w", err)
 	}
 	if len(parsed.Choices) == 0 {
-		return ChatResponse{}, errors.New("llm: response contains no choices")
+		return ChatResponse{Usage: parsed.Usage}, ErrNoChoices
 	}
 
 	choice := parsed.Choices[0]

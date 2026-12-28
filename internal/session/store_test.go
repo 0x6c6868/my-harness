@@ -1,15 +1,111 @@
 package session
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/0x6c6868/my-harness/internal/ctxmgr"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
 )
+
+func TestSessionCompactionMaxStepsAndRollback(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	s := New("hello", "system")
+	s.Model, s.WorkDir = "offline", store.Dir
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: "原始目标"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "x"}, {ID: "y"}}},
+		{Role: llm.RoleTool, ToolCallID: "y", Content: strings.Repeat("内容", 5000)},
+		{Role: llm.RoleTool, ToolCallID: "x", Content: "结果"},
+	}
+	res := loop.AgentResult{
+		RunResult:  loop.RunResult{StopReason: loop.StopMaxSteps, Steps: 1},
+		History:    history,
+		Compaction: ctxmgr.CompactionState{Summary: "摘要", CompactedCount: 1},
+	}
+	if ok, err := store.SaveTurn(s, res, loop.ErrMaxStepsReached); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	s, err := store.Load(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Compaction == nil || s.Compaction.UpdatedAt.IsZero() || s.compaction() != res.Compaction || len(s.History) != 5 ||
+		s.History[0].Content != "原始目标" || s.History[2].Content != history[2].Content || s.History[4].Role != llm.RoleAssistant || s.validateHistory() != nil {
+		t.Fatal("incomplete history or summary on max_steps")
+	}
+	mgr, err := s.Context()
+	if err != nil || mgr.Compaction() != res.Compaction || mgr.Build()[2].ToolCalls[1].ID != "y" {
+		t.Fatalf("bad restore: %v", err)
+	}
+	path := filepath.Join(store.Dir, s.ID+".json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []loop.StopReason{loop.StopError, loop.StopInterrupted, loop.StopTimeout} {
+		failed := loop.AgentResult{
+			RunResult:  loop.RunResult{StopReason: reason},
+			Compaction: ctxmgr.CompactionState{Summary: "不应保存", CompactedCount: 4},
+		}
+		if ok, err := store.SaveTurn(s, failed, errors.New("failure")); ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) || s.compaction() != res.Compaction || s.TurnCount != 1 {
+		t.Fatal("uncommitted state escaped the failed turn")
+	}
+}
+
+func TestSessionRejectsInvalidCompaction(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	s := New("old", "system")
+	s.Model, s.WorkDir = "offline", store.Dir
+	res := loop.AgentResult{
+		RunResult: loop.RunResult{StopReason: loop.StopCompleted},
+		History: []llm.Message{
+			{Role: llm.RoleUser}, {Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "a"}, {ID: "b"}}},
+			{Role: llm.RoleTool, ToolCallID: "a"}, {Role: llm.RoleTool, ToolCallID: "b"}, {Role: llm.RoleAssistant},
+		},
+	}
+	if ok, err := store.SaveTurn(s, res, nil); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	path := filepath.Join(store.Dir, s.ID+".json")
+	old, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(old, []byte(`"compaction"`)) {
+		t.Fatal("unexpected compaction", err)
+	}
+	if restored, err := store.Load(s.ID); err != nil || restored.Compaction != nil {
+		t.Fatal("legacy session", err)
+	}
+	for _, bad := range []CompactionState{
+		{Summary: "bad", CompactedCount: -1}, {Summary: "bad", CompactedCount: 6},
+		{Summary: " \t", CompactedCount: 1}, {Summary: "bad", CompactedCount: 0},
+		{Summary: "bad", CompactedCount: 2}, {Summary: "bad", CompactedCount: 3},
+	} {
+		s.Compaction = &bad
+		if _, err := s.Context(); err == nil || !strings.Contains(err.Error(), "compaction") {
+			t.Fatal(bad, err)
+		}
+		data, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Load(s.ID); err == nil || !strings.Contains(err.Error(), "compaction") {
+			t.Fatal(bad, err)
+		}
+	}
+}
 
 func TestInvalidSession(t *testing.T) {
 	store := Store{Dir: t.TempDir()}

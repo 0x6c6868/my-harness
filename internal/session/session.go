@@ -16,20 +16,38 @@ import (
 const version = 1
 
 type Session struct {
-	Version      int             `json:"version"`
-	ID           string          `json:"id"`
-	Title        string          `json:"title"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
-	Model        string          `json:"model"`
-	WorkDir      string          `json:"workdir"`
-	SystemPrompt string          `json:"system_prompt"`
-	Tools        []string        `json:"tools"`
-	Status       loop.StopReason `json:"status"`
-	LastError    string          `json:"last_error,omitempty"`
-	TurnCount    int             `json:"turn_count"`
-	Turns        []Turn          `json:"turns"`
-	History      []llm.Message   `json:"history"`
+	Version      int              `json:"version"`
+	ID           string           `json:"id"`
+	Title        string           `json:"title"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
+	Model        string           `json:"model"`
+	WorkDir      string           `json:"workdir"`
+	SystemPrompt string           `json:"system_prompt"`
+	Tools        []string         `json:"tools"`
+	Status       loop.StopReason  `json:"status"`
+	LastError    string           `json:"last_error,omitempty"`
+	TurnCount    int              `json:"turn_count"`
+	Turns        []Turn           `json:"turns"`
+	History      []llm.Message    `json:"history"`
+	Compaction   *CompactionState `json:"compaction,omitempty"`
+}
+
+// CompactionState 独立保存摘要，游标指向 History 中第一条未压缩消息。
+type CompactionState struct {
+	Summary        string    `json:"summary"`
+	CompactedCount int       `json:"compacted_count"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+func (s *Session) compaction() ctxmgr.CompactionState {
+	if s.Compaction == nil {
+		return ctxmgr.CompactionState{}
+	}
+	return ctxmgr.CompactionState{
+		Summary:        s.Compaction.Summary,
+		CompactedCount: s.Compaction.CompactedCount,
+	}
 }
 
 type Turn struct {
@@ -58,6 +76,9 @@ func (s *Session) Context() (*ctxmgr.Manager, error) {
 		if err := mgr.AddMessage(m); err != nil {
 			return nil, err
 		}
+	}
+	if err := mgr.RestoreCompaction(s.compaction()); err != nil {
+		return nil, err
 	}
 	return mgr, nil
 }
@@ -103,7 +124,7 @@ func (s *Session) validateHistory() error {
 	if turns != s.TurnCount {
 		return fmt.Errorf("history: got %d turns, expected %d", turns, s.TurnCount)
 	}
-	return nil
+	return s.compaction().Validate(s.History)
 }
 
 // SaveTurn 只提交正常完成或耗尽步数的轮次。返回值表示是否实际写入。
@@ -125,8 +146,18 @@ func (store Store) SaveTurn(s *Session, res loop.AgentResult, runErr error) (boo
 	}
 	next.Status = res.StopReason
 	next.UpdatedAt = time.Now().UTC()
+	if previous := s.compaction(); res.Compaction != previous {
+		if res.Compaction.CompactedCount <= previous.CompactedCount {
+			return false, fmt.Errorf("compaction: cursor must advance when replacing summary")
+		}
+		next.Compaction = &CompactionState{
+			Summary:        res.Compaction.Summary,
+			CompactedCount: res.Compaction.CompactedCount,
+			UpdatedAt:      next.UpdatedAt,
+		}
+	}
 	next.TurnCount++
-	next.Turns = append(s.Turns, Turn{
+	next.Turns = append(slices.Clip(s.Turns), Turn{
 		Index: next.TurnCount, RunID: res.RunID, Status: next.Status,
 		Steps: res.Steps, Usage: res.TotalUsage, Error: next.LastError,
 		Timestamp: next.UpdatedAt,

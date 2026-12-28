@@ -113,14 +113,16 @@ func runCLI(ctx context.Context, args []string) int {
 	}
 
 	agent := loop.NewAgent(client, loop.Options{
-		MaxSteps:     opts.cfg.MaxSteps,
-		Timeout:      opts.cfg.Timeout,
-		Model:        opts.cfg.Model,
-		Temperature:  opts.cfg.Temperature,
-		SystemPrompt: sess.SystemPrompt,
-		WorkDir:      opts.cfg.WorkDir,
-		Tools:        registry,
-		Trace:        tracer,
+		MaxSteps:         opts.cfg.MaxSteps,
+		MaxContextTokens: opts.cfg.MaxContextTokens,
+		CompactThreshold: opts.cfg.CompactThreshold,
+		Timeout:          opts.cfg.Timeout,
+		Model:            opts.cfg.Model,
+		Temperature:      opts.cfg.Temperature,
+		SystemPrompt:     sess.SystemPrompt,
+		WorkDir:          opts.cfg.WorkDir,
+		Tools:            registry,
+		Trace:            tracer,
 	})
 
 	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
@@ -159,6 +161,8 @@ func parseCLI(args []string) (cliOptions, bool) {
 	fs.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
 	fs.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
+	fs.IntVar(&cfg.MaxContextTokens, "max-context-tokens", cfg.MaxContextTokens, "context window in tokens (overrides HARNESS_MAX_CONTEXT_TOKENS)")
+	fs.Float64Var(&cfg.CompactThreshold, "compact-threshold", cfg.CompactThreshold, "compaction threshold (0, 1] (overrides HARNESS_COMPACT_THRESHOLD)")
 	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "overall run timeout, e.g. 30s, 2m (overrides HARNESS_TIMEOUT)")
 	fs.StringVar(&cfg.WorkDir, "workdir", cfg.WorkDir, "working directory for tools (overrides HARNESS_WORKDIR)")
 	fs.StringVar(&cfg.TraceFile, "trace", cfg.TraceFile, "JSONL trace file path or directory (overrides HARNESS_TRACE_FILE)")
@@ -180,7 +184,7 @@ func parseCLI(args []string) (cliOptions, bool) {
 
 	opts.prompt = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if opts.prompt == "" {
-		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--timeout D] <prompt>")
+		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--max-context-tokens N] [--compact-threshold F] [--timeout D] <prompt>")
 		return opts, false
 	}
 	opts.cfg = cfg

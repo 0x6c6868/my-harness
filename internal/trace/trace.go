@@ -16,28 +16,45 @@ import (
 	"github.com/0x6c6868/my-harness/internal/llm"
 )
 
-// EventType 标识 JSONL Trace 中的 4 类标准事件。
+// EventType 标识 JSONL Trace 中的标准事件。
 type EventType string
 
 const (
-	EventRunStart EventType = "run_start"
-	EventLLMCall  EventType = "llm_call"
-	EventToolCall EventType = "tool_call"
-	EventRunEnd   EventType = "run_end"
+	EventRunStart   EventType = "run_start"
+	EventLLMCall    EventType = "llm_call"
+	EventToolCall   EventType = "tool_call"
+	EventCompaction EventType = "compaction"
+	EventRunEnd     EventType = "run_end"
 )
 
 // Event 是写入 JSONL 的单条原始轨迹记录。
 // 每条记录均包含公共元信息（ts、run_id、step、type、duration_ms）与对应事件载荷。
 type Event struct {
-	Timestamp  string        `json:"ts"`
-	RunID      string        `json:"run_id"`
-	Step       int           `json:"step"`
-	Type       EventType     `json:"type"`
-	DurationMS int64         `json:"duration_ms"`
-	RunStart   *RunStartData `json:"run_start,omitempty"`
-	LLMCall    *LLMCallData  `json:"llm_call,omitempty"`
-	ToolCall   *ToolCallData `json:"tool_call,omitempty"`
-	RunEnd     *RunEndData   `json:"run_end,omitempty"`
+	Timestamp  string          `json:"ts"`
+	RunID      string          `json:"run_id"`
+	Step       int             `json:"step"`
+	Type       EventType       `json:"type"`
+	DurationMS int64           `json:"duration_ms"`
+	RunStart   *RunStartData   `json:"run_start,omitempty"`
+	LLMCall    *LLMCallData    `json:"llm_call,omitempty"`
+	ToolCall   *ToolCallData   `json:"tool_call,omitempty"`
+	Compaction *CompactionData `json:"compaction,omitempty"`
+	RunEnd     *RunEndData     `json:"run_end,omitempty"`
+}
+
+// CompactionData 记录一次压缩（含所有摘要重试），耗时沿用 Event.DurationMS。
+type CompactionData struct {
+	Trigger        string    `json:"trigger"`
+	Status         string    `json:"status"`
+	BeforeTokens   int       `json:"before_tokens"`
+	AfterTokens    int       `json:"after_tokens"`
+	BeforeMessages int       `json:"before_messages"`
+	AfterMessages  int       `json:"after_messages"`
+	CompactedCount int       `json:"compacted_count"`
+	SummaryChars   int       `json:"summary_chars"`
+	Usage          llm.Usage `json:"usage"`
+	Retries        int       `json:"retries"`
+	Error          string    `json:"error,omitempty"`
 }
 
 // RunStartData 记录一次运行的初始配置（严禁包含 API Key 等敏感信息）。

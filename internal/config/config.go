@@ -9,19 +9,26 @@ import (
 	"time"
 )
 
+const (
+	DefaultMaxContextTokens = 128000
+	DefaultCompactThreshold = 0.8
+)
+
 // Config 保存单次 Agent 运行所需的全部配置。
 // Provider 用于区分协议实现（默认 "deepseek"，兼容 OpenAI 协议，后续可扩展 "anthropic" / "gemini" 等）。
 type Config struct {
-	Provider    string
-	BaseURL     string
-	APIKey      string
-	Model       string
-	Temperature float64
-	MaxSteps    int
-	Timeout     time.Duration
-	WorkDir     string
-	TraceFile   string
-	SessionDir  string
+	Provider         string
+	BaseURL          string
+	APIKey           string
+	Model            string
+	Temperature      float64
+	MaxSteps         int
+	MaxContextTokens int
+	CompactThreshold float64
+	Timeout          time.Duration
+	WorkDir          string
+	TraceFile        string
+	SessionDir       string
 }
 
 // Default 返回一组安全、可直接用于本地开发的默认配置（默认指向 DeepSeek，不含密钥）。
@@ -32,14 +39,16 @@ func Default() Config {
 		sessions = filepath.Join(home, ".my-harness", "sessions")
 	}
 	return Config{
-		SessionDir:  sessions,
-		Provider:    "deepseek",
-		BaseURL:     "https://api.deepseek.com/v1",
-		Model:       "deepseek-chat",
-		Temperature: 0.2,
-		MaxSteps:    15,
-		Timeout:     2 * time.Minute,
-		WorkDir:     wd,
+		SessionDir:       sessions,
+		Provider:         "deepseek",
+		BaseURL:          "https://api.deepseek.com/v1",
+		Model:            "deepseek-chat",
+		Temperature:      0.2,
+		MaxSteps:         15,
+		MaxContextTokens: DefaultMaxContextTokens,
+		CompactThreshold: DefaultCompactThreshold,
+		Timeout:          2 * time.Minute,
+		WorkDir:          wd,
 	}
 }
 
@@ -51,6 +60,8 @@ func Default() Config {
 //   - HARNESS_MODEL (默认 deepseek-chat)
 //   - HARNESS_TEMPERATURE (默认 0.2，范围 0~2)
 //   - HARNESS_MAX_STEPS (默认 15)
+//   - HARNESS_MAX_CONTEXT_TOKENS (默认 128000)
+//   - HARNESS_COMPACT_THRESHOLD (默认 0.8)
 //   - HARNESS_TIMEOUT (默认 2m，支持 Go duration 如 30s / 2m)
 //   - HARNESS_WORKDIR
 //   - HARNESS_TRACE_FILE
@@ -85,6 +96,17 @@ func FromEnv() Config {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.MaxSteps = n
 		}
+	}
+	// 无法解析时保留非法值，让 CLI 仍可覆盖，最终由 Validate 统一报错。
+	if v := strings.TrimSpace(os.Getenv("HARNESS_MAX_CONTEXT_TOKENS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			n = 0
+		}
+		cfg.MaxContextTokens = n
+	}
+	if v := strings.TrimSpace(os.Getenv("HARNESS_COMPACT_THRESHOLD")); v != "" {
+		cfg.CompactThreshold, _ = strconv.ParseFloat(v, 64)
 	}
 	if v := strings.TrimSpace(os.Getenv("HARNESS_TIMEOUT")); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
@@ -129,6 +151,12 @@ func (c Config) Validate() error {
 	}
 	if c.MaxSteps <= 0 {
 		return errors.New("config: max_steps must be > 0")
+	}
+	if c.MaxContextTokens <= 0 {
+		return errors.New("config: max_context_tokens must be > 0")
+	}
+	if !(c.CompactThreshold > 0 && c.CompactThreshold <= 1) {
+		return errors.New("config: compact_threshold must be in (0, 1]")
 	}
 	if c.Timeout <= 0 {
 		return errors.New("config: timeout must be > 0")

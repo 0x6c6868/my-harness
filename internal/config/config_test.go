@@ -8,6 +8,9 @@ import (
 
 func TestDefaultAndValidate(t *testing.T) {
 	cfg := Default()
+	if cfg.MaxContextTokens != 128000 || cfg.CompactThreshold != 0.8 {
+		t.Fatalf("unexpected default context budget: %d, %g", cfg.MaxContextTokens, cfg.CompactThreshold)
+	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when APIKey is empty")
 	}
@@ -20,6 +23,38 @@ func TestDefaultAndValidate(t *testing.T) {
 	cfg.Temperature = 2.5
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when Temperature > 2")
+	}
+}
+
+func TestContextBudgetEnv(t *testing.T) {
+	t.Setenv("HARNESS_PROVIDER", "deepseek")
+	t.Setenv("HARNESS_API_KEY", "test")
+	t.Setenv("HARNESS_TEMPERATURE", "0.2")
+	for _, tc := range []struct {
+		window, threshold string
+		wantError         string
+	}{
+		{"4096", "1", ""},
+		{"0", "0.8", "max_context_tokens"},
+		{"-1", "0.8", "max_context_tokens"},
+		{"bad", "0.8", "max_context_tokens"},
+		{"2048", "0", "compact_threshold"},
+		{"2048", "-0.2", "compact_threshold"},
+		{"2048", "1.01", "compact_threshold"},
+		{"2048", "NaN", "compact_threshold"},
+		{"2048", "bad", "compact_threshold"},
+	} {
+		t.Setenv("HARNESS_MAX_CONTEXT_TOKENS", tc.window)
+		t.Setenv("HARNESS_COMPACT_THRESHOLD", tc.threshold)
+		cfg := FromEnv()
+		err := cfg.Validate()
+		if tc.wantError == "" {
+			if err != nil || cfg.MaxContextTokens != 4096 || cfg.CompactThreshold != 1 {
+				t.Fatalf("window=%d threshold=%g err=%v", cfg.MaxContextTokens, cfg.CompactThreshold, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+			t.Fatalf("window=%s threshold=%s err=%v", tc.window, tc.threshold, err)
+		}
 	}
 }
 

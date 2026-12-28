@@ -15,15 +15,18 @@ import (
 
 // agentRun 保存单次任务执行期间的局部状态。
 type agentRun struct {
-	runID         string
-	client        llm.Client
-	model         string
-	temperature   float64
-	ctxMgr        *ctxmgr.Manager
-	tools         *tools.Registry
-	fallbackTools []llm.ToolSpec
-	tracer        *trace.Writer
-	maxToolChars  int
+	runID            string
+	client           llm.Client
+	model            string
+	temperature      float64
+	ctxMgr           *ctxmgr.Manager
+	tools            *tools.Registry
+	fallbackTools    []llm.ToolSpec
+	tracer           *trace.Writer
+	maxToolChars     int
+	maxContextTokens int
+	thresholdTokens  int
+	promptHistoryLen int // 上次成功的主请求覆盖的原始历史长度
 
 	response   llm.ChatResponse
 	totalUsage llm.Usage
@@ -31,41 +34,13 @@ type agentRun struct {
 
 // step 执行一轮完整的「组装上下文 -> 调 LLM -> 续跑/终止判定 -> 串行执行工具并回填」。
 func (r *agentRun) step(ctx context.Context, stepNum int) (bool, error) {
-	messages := r.ctxMgr.Build()
-	req := llm.ChatRequest{
-		Model:       r.model,
-		Messages:    messages,
-		Tools:       r.toolSpecs(),
-		Temperature: r.temperature,
-	}
-
-	llmStart := time.Now()
-	resp, err := r.client.Chat(ctx, req)
-	llmDur := time.Since(llmStart)
-
-	_ = r.tracer.Write(trace.Event{
-		RunID:      r.runID,
-		Step:       stepNum,
-		Type:       trace.EventLLMCall,
-		DurationMS: llmDur.Milliseconds(),
-		LLMCall: &trace.LLMCallData{
-			MessageCount: len(messages),
-			Messages:     messages,
-			Content:      resp.Message.Content,
-			ToolCalls:    resp.Message.ToolCalls,
-			FinishReason: resp.FinishReason,
-			Usage:        resp.Usage,
-			Error:        errString(err),
-		},
-	})
+	resp, err := r.chatStep(ctx, stepNum)
 	if err != nil {
 		return false, err
 	}
 
 	r.response = resp
-	r.totalUsage.PromptTokens += resp.Usage.PromptTokens
-	r.totalUsage.CompletionTokens += resp.Usage.CompletionTokens
-	r.totalUsage.TotalTokens += resp.Usage.TotalTokens
+	r.promptHistoryLen = r.ctxMgr.HistoryLen()
 	r.ctxMgr.AddAssistantMessage(resp.Message)
 
 	// 无工具调用：仅在非截断时自然结束；finish_reason == "length" 视为截断异常。
@@ -87,6 +62,65 @@ func (r *agentRun) step(ctx context.Context, stepNum int) (bool, error) {
 	}
 
 	return false, nil
+}
+
+// chatStep 在同一步内完成预防性压缩、主请求以及至多一次超窗补救。
+func (r *agentRun) chatStep(ctx context.Context, step int) (llm.ChatResponse, error) {
+	req := llm.ChatRequest{
+		Model:       r.model,
+		Temperature: r.temperature,
+		Messages:    r.ctxMgr.Build(),
+		Tools:       r.toolSpecs(),
+	}
+	estimated := ctxmgr.EstimateTokens(req)
+	if last := r.response.Usage.PromptTokens; last > 0 {
+		estimated = max(estimated, last+r.ctxMgr.AddedTokens(r.promptHistoryLen))
+	}
+	if estimated >= r.thresholdTokens {
+		if err := r.compact(ctx, step, &req, estimated, false); err != nil {
+			return llm.ChatResponse{}, err
+		}
+	}
+	resp, err := r.callMain(ctx, step, req)
+	if !llm.IsContextLengthExceeded(err) {
+		return resp, err
+	}
+	if err := r.compact(ctx, step, &req, ctxmgr.EstimateTokens(req), true); err != nil {
+		return llm.ChatResponse{}, fmt.Errorf("loop: context length exceeded, emergency compaction: %w", err)
+	}
+	resp, err = r.callMain(ctx, step, req)
+	if llm.IsContextLengthExceeded(err) {
+		return resp, fmt.Errorf("loop: context length still exceeded after compaction: %w", err)
+	}
+	return resp, err
+}
+
+func (r *agentRun) callMain(ctx context.Context, step int, req llm.ChatRequest) (llm.ChatResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return llm.ChatResponse{}, err
+	}
+	start := time.Now()
+	resp, err := r.client.Chat(ctx, req)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	r.totalUsage.Add(resp.Usage)
+	_ = r.tracer.Write(trace.Event{
+		RunID:      r.runID,
+		Step:       step,
+		Type:       trace.EventLLMCall,
+		DurationMS: time.Since(start).Milliseconds(),
+		LLMCall: &trace.LLMCallData{
+			MessageCount: len(req.Messages),
+			Messages:     req.Messages,
+			Content:      resp.Message.Content,
+			ToolCalls:    resp.Message.ToolCalls,
+			FinishReason: resp.FinishReason,
+			Usage:        resp.Usage,
+			Error:        errString(err),
+		},
+	})
+	return resp, err
 }
 
 func (r *agentRun) executeToolCall(ctx context.Context, stepNum, idx int, tc llm.ToolCall) error {
