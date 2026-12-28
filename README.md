@@ -2,7 +2,7 @@
 
 用 Go 零第三方依赖从零搭建的轻量级 Agent Harness。
 
-当前处于 **v0.1（最小可控闭环）**：已实现多步 Agent Loop、上下文管理与截断、3 个基础内置工具、JSONL 轨迹落盘、超时与中断控制，以及离线单测和端到端冒烟入口。
+当前处于 **v0.1（最小可控闭环）**：已实现多步 Agent Loop、上下文管理与截断、3 个基础内置工具、JSONL 轨迹落盘、超时与中断控制及离线单测。
 
 ## 核心能力（v0.1）
 
@@ -22,7 +22,6 @@ internal/ctxmgr/    消息历史管理、原子组滑窗、超长工具输出截
 internal/tools/     Tool 接口、Registry 与 read_file/write_file/run_shell
 internal/trace/     即时刷盘 JSONL 轨迹记录器
 internal/loop/      Agent、RunWithLifecycle 守卫与单步执行循环
-examples/           ctxmgr_demo 与 v0.1 端到端冒烟测试入口
 docs/               架构设计文档
 ```
 
@@ -64,9 +63,6 @@ go test -v -count=1 ./...
 
 # 静态检查与构建
 go vet ./... && go build ./...
-
-# 手动端到端冒烟测试（需要真实 MY_HARNESS_DEEPSEEK_API_KEY）
-go run ./examples/smoke_v01
 ```
 
 ## 文档
