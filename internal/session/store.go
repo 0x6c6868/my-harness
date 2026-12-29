@@ -32,7 +32,8 @@ func (s *Session) validate(id string) error {
 	if err := s.validateHistory(); err != nil {
 		return err
 	}
-	if s.TurnCount < 1 || len(s.Turns) != s.TurnCount || s.Turns[s.TurnCount-1].Status != s.Status || (s.Status != loop.StopCompleted && s.Status != loop.StopMaxSteps) {
+	validStatus := s.Status == loop.StopCompleted || s.Status == loop.StopMaxSteps || s.Status == loop.StopRepeatedFailure
+	if s.TurnCount < 1 || len(s.Turns) != s.TurnCount || s.Turns[s.TurnCount-1].Status != s.Status || !validStatus {
 		return fmt.Errorf("invalid session turns or status")
 	}
 	if strings.TrimSpace(s.Model) == "" || !filepath.IsAbs(s.WorkDir) {

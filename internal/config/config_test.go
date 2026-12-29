@@ -8,8 +8,8 @@ import (
 
 func TestDefaultAndValidate(t *testing.T) {
 	cfg := Default()
-	if cfg.MaxContextTokens != 128000 || cfg.CompactThreshold != 0.8 {
-		t.Fatalf("unexpected default context budget: %d, %g", cfg.MaxContextTokens, cfg.CompactThreshold)
+	if cfg.MaxContextTokens != 128000 || cfg.CompactThreshold != 0.8 || cfg.MaxRepeatedFailures != 3 {
+		t.Fatalf("unexpected defaults: window=%d threshold=%g repeated=%d", cfg.MaxContextTokens, cfg.CompactThreshold, cfg.MaxRepeatedFailures)
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when APIKey is empty")
@@ -23,6 +23,34 @@ func TestDefaultAndValidate(t *testing.T) {
 	cfg.Temperature = 2.5
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error when Temperature > 2")
+	}
+}
+
+func TestMaxRepeatedFailuresEnv(t *testing.T) {
+	t.Setenv("HARNESS_PROVIDER", "deepseek")
+	t.Setenv("HARNESS_API_KEY", "test")
+	for _, tc := range []struct {
+		raw       string
+		want      int
+		wantError bool
+	}{
+		{"", 3, false},
+		{"5", 5, false},
+		{"1", 1, false},
+		{"0", 0, true},
+		{"-2", -2, true},
+		{"bad", 0, true},
+	} {
+		t.Setenv("HARNESS_MAX_REPEATED_FAILURES", tc.raw)
+		cfg := FromEnv()
+		err := cfg.Validate()
+		if tc.wantError {
+			if err == nil || !strings.Contains(err.Error(), "max_repeated_failures") {
+				t.Fatalf("raw=%q: got err=%v", tc.raw, err)
+			}
+		} else if err != nil || cfg.MaxRepeatedFailures != tc.want {
+			t.Fatalf("raw=%q: got %d err=%v, want %d", tc.raw, cfg.MaxRepeatedFailures, err, tc.want)
+		}
 	}
 }
 

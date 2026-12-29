@@ -31,11 +31,13 @@ type Options struct {
 //  2. 内部保留全量原始历史（供 Trace/审计/后续 Compaction 使用），Build 输出裁剪与截断后的视图；
 //  3. 历史裁剪以不可拆分的「原子组」为单位，确保 assistant(tool_calls) 与对应 tool 结果成对出现。
 type Manager struct {
-	systemPrompt   string
-	history        []llm.Message
-	summary        string
-	compactedCount int // 已摘要的原始消息数，始终落在原子组边界。
-	opts           Options
+	systemPrompt    string
+	history         []llm.Message
+	summary         string
+	compactedCount  int // 已摘要的原始消息数，始终落在原子组边界。
+	snapshotContent string
+	snapshotBefore  int // 临时工作区数据快照插入在本轮用户输入（history[snapshotBefore]）之前，不写入历史或摘要。
+	opts            Options
 }
 
 func New(opts Options) *Manager {
@@ -59,6 +61,19 @@ func (m *Manager) SystemPrompt() string {
 // SetSystemPrompt 更新独立的系统提示词，不影响已有历史消息。
 func (m *Manager) SetSystemPrompt(prompt string) {
 	m.systemPrompt = prompt
+}
+
+// SetWorkspaceSnapshot 设置仅在组装请求时临时注入的工作区数据快照（不写入历史、摘要或 Session）。
+// beforeIndex 是本轮用户输入在原始历史中的索引，运行内快照保持在该位置之前，后续消息追加在其后。
+func (m *Manager) SetWorkspaceSnapshot(content string, beforeIndex int) {
+	m.snapshotContent = content
+	m.snapshotBefore = beforeIndex
+}
+
+// ClearWorkspaceSnapshot 清除临时工作区数据快照。
+func (m *Manager) ClearWorkspaceSnapshot() {
+	m.snapshotContent = ""
+	m.snapshotBefore = 0
 }
 
 // AddUserMessage 追加一条用户消息。
@@ -114,10 +129,22 @@ func (m *Manager) History() []llm.Message {
 	return out
 }
 
-// Build 依次拼接原始 System Prompt、可选的滚动摘要和按原子组滑窗的未压缩历史。
+// Build 依次拼接原始 System Prompt、可选的滚动摘要、按原子组滑窗的未压缩历史，以及可选的临时工作区数据快照。
 func (m *Manager) Build() []llm.Message {
-	groups := splitAtomicGroups(m.truncated(m.history[m.compactedCount:]))
-	return assemble(m.systemPrompt, m.summary, selectRecentGroups(groups, m.opts.MaxHistoryChars))
+	groups := splitIndexedGroups(m.truncated(m.history[m.compactedCount:]), m.compactedCount)
+	budget := m.historyCharBudget()
+	return assemble(m.systemPrompt, m.summary, m.snapshotContent, m.snapshotBefore, selectRecentGroups(groups, budget))
+}
+
+func (m *Manager) historyCharBudget() int {
+	if m.opts.MaxHistoryChars < 0 || m.snapshotContent == "" {
+		return m.opts.MaxHistoryChars
+	}
+	remaining := m.opts.MaxHistoryChars - len([]rune(m.snapshotContent))
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }
 
 // truncated 让摘要输入和主请求遵循相同的工具输出上限，不修改原始历史。
@@ -139,37 +166,78 @@ func (m *Manager) truncated(history []llm.Message) []llm.Message {
 	return viewHistory
 }
 
-func assemble(system, summary string, groups [][]llm.Message) []llm.Message {
+type indexedGroup struct {
+	startIndex int
+	messages   []llm.Message
+}
+
+func assemble(system, summary, snapshot string, snapshotBefore int, groups []indexedGroup) []llm.Message {
 	totalMsgs := 0
 	for _, g := range groups {
-		totalMsgs += len(g)
+		totalMsgs += len(g.messages)
 	}
-	result := make([]llm.Message, 0, totalMsgs+3)
+	result := make([]llm.Message, 0, totalMsgs+4)
 	if system != "" {
 		result = append(result, llm.Message{Role: llm.RoleSystem, Content: system})
 	}
+
+	splitIdx := len(groups)
+	if snapshot != "" {
+		for i, g := range groups {
+			if g.startIndex >= snapshotBefore {
+				splitIdx = i
+				break
+			}
+		}
+	}
+	beforeGroups, afterGroups := groups[:splitIdx], groups[splitIdx:]
+
 	if summary != "" {
 		result = append(result, llm.Message{
 			Role:    llm.RoleUser,
 			Content: "<conversation_summary>\n" + summary + "\n</conversation_summary>",
 		})
-		// 以滑窗后的实际首条消息为准，避免连续 user；确认消息不进入原始历史。
-		if len(groups) > 0 && groups[0][0].Role == llm.RoleUser {
+		// 以滑窗后的实际后续消息为准，避免连续 user；确认消息不进入原始历史。
+		nextIsUser := false
+		switch {
+		case len(beforeGroups) > 0:
+			nextIsUser = beforeGroups[0].messages[0].Role == llm.RoleUser
+		case snapshot != "":
+			nextIsUser = true
+		case len(afterGroups) > 0:
+			nextIsUser = afterGroups[0].messages[0].Role == llm.RoleUser
+		}
+		if nextIsUser {
 			result = append(result, llm.Message{Role: llm.RoleAssistant, Content: "已了解历史摘要。"})
 		}
 	}
-	for _, g := range groups {
-		result = append(result, g...)
+	for _, g := range beforeGroups {
+		result = append(result, g.messages...)
+	}
+	if snapshot != "" {
+		// 若紧随其后是本轮用户消息，则仅在请求副本中将带数据边界的快照前置合并到该消息，不改原始历史，避免多余确认消息。
+		if len(afterGroups) > 0 && afterGroups[0].messages[0].Role == llm.RoleUser {
+			merged := cloneMessage(afterGroups[0].messages[0])
+			merged.Content = snapshot + "\n\n" + merged.Content
+			result = append(result, merged)
+			result = append(result, afterGroups[0].messages[1:]...)
+			afterGroups = afterGroups[1:]
+		} else {
+			result = append(result, llm.Message{Role: llm.RoleUser, Content: snapshot})
+		}
+	}
+	for _, g := range afterGroups {
+		result = append(result, g.messages...)
 	}
 	return result
 }
 
-// splitAtomicGroups 将扁平消息切片划分为不可拆分的原子组：
+// splitIndexedGroups 将扁平消息切片划分为不可拆分的原子组，并记录每组在原始历史中的起始索引：
 //   - assistant(含 ToolCalls) + 紧随其后与之对应的所有 tool 结果 → 绑定为同一组；
 //   - user / 普通 assistant → 各自成组；
 //   - 意外出现的前置孤儿 tool 消息会被直接过滤，防止发给 API 触发 HTTP 400。
-func splitAtomicGroups(msgs []llm.Message) [][]llm.Message {
-	var groups [][]llm.Message
+func splitIndexedGroups(msgs []llm.Message, baseIndex int) []indexedGroup {
+	var groups []indexedGroup
 	for i := 0; i < len(msgs); {
 		msg := msgs[i]
 		if msg.Role == llm.RoleTool {
@@ -192,18 +260,18 @@ func splitAtomicGroups(msgs []llm.Message) [][]llm.Message {
 				}
 				j++
 			}
-			groups = append(groups, group)
+			groups = append(groups, indexedGroup{startIndex: baseIndex + i, messages: group})
 			i = j
 			continue
 		}
-		groups = append(groups, []llm.Message{msg})
+		groups = append(groups, indexedGroup{startIndex: baseIndex + i, messages: []llm.Message{msg}})
 		i++
 	}
 	return groups
 }
 
 // selectRecentGroups 按预算从最新原子组向前选取，保证顺序不变且至少保留最新 1 组。
-func selectRecentGroups(groups [][]llm.Message, maxChars int) [][]llm.Message {
+func selectRecentGroups(groups []indexedGroup, maxChars int) []indexedGroup {
 	if len(groups) == 0 || maxChars < 0 {
 		return groups
 	}
@@ -211,7 +279,7 @@ func selectRecentGroups(groups [][]llm.Message, maxChars int) [][]llm.Message {
 	used := 0
 	startIdx := len(groups)
 	for i := len(groups) - 1; i >= 0; i-- {
-		size := groupChars(groups[i])
+		size := groupChars(groups[i].messages)
 		// 永远至少保留最新 1 组，避免单组超预算时把消息列表删空。
 		if i < len(groups)-1 && used+size > maxChars {
 			break

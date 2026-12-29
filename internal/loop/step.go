@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -15,18 +16,21 @@ import (
 
 // agentRun 保存单次任务执行期间的局部状态。
 type agentRun struct {
-	runID            string
-	client           llm.Client
-	model            string
-	temperature      float64
-	ctxMgr           *ctxmgr.Manager
-	tools            *tools.Registry
-	fallbackTools    []llm.ToolSpec
-	tracer           *trace.Writer
-	maxToolChars     int
-	maxContextTokens int
-	thresholdTokens  int
-	promptHistoryLen int // 上次成功的主请求覆盖的原始历史长度
+	runID               string
+	client              llm.Client
+	model               string
+	temperature         float64
+	ctxMgr              *ctxmgr.Manager
+	tools               *tools.Registry
+	fallbackTools       []llm.ToolSpec
+	tracer              *trace.Writer
+	maxToolChars        int
+	maxContextTokens    int
+	thresholdTokens     int
+	maxRepeatedFailures int
+	lastFailedSig       string
+	consecutiveFailures int
+	promptHistoryLen    int // 上次成功的主请求覆盖的原始历史长度
 
 	response   llm.ChatResponse
 	totalUsage llm.Usage
@@ -56,8 +60,16 @@ func (r *agentRun) step(ctx context.Context, stepNum int) (bool, error) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr
 		}
-		if err := r.executeToolCall(ctx, stepNum, idx, tc); err != nil {
+		isErr, err := r.executeToolCall(ctx, stepNum, tc)
+		if err != nil {
 			return false, err
+		}
+		if r.recordToolOutcome(tc, isErr) {
+			if err := r.skipRemainingToolCalls(stepNum, resp.Message.ToolCalls[idx+1:]); err != nil {
+				return false, err
+			}
+			return false, fmt.Errorf("%w: tool %q failed %d consecutive times with identical arguments",
+				ErrRepeatedFailure, tc.Function.Name, r.consecutiveFailures)
 		}
 	}
 
@@ -104,6 +116,7 @@ func (r *agentRun) callMain(ctx context.Context, step int, req llm.ChatRequest) 
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		err = ctxErr
 	}
+	normalizeToolCallIDs(step, resp.Message.ToolCalls)
 	r.totalUsage.Add(resp.Usage)
 	_ = r.tracer.Write(trace.Event{
 		RunID:      r.runID,
@@ -123,11 +136,8 @@ func (r *agentRun) callMain(ctx context.Context, step int, req llm.ChatRequest) 
 	return resp, err
 }
 
-func (r *agentRun) executeToolCall(ctx context.Context, stepNum, idx int, tc llm.ToolCall) error {
-	callID := strings.TrimSpace(tc.ID)
-	if callID == "" {
-		callID = fmt.Sprintf("call_%d_%d", stepNum, idx+1)
-	}
+func (r *agentRun) executeToolCall(ctx context.Context, stepNum int, tc llm.ToolCall) (bool, error) {
+	callID := tc.ID
 	toolName := tc.Function.Name
 	rawArgs := strings.TrimSpace(tc.Function.Arguments)
 
@@ -150,7 +160,7 @@ func (r *agentRun) executeToolCall(ctx context.Context, stepNum, idx int, tc llm
 				Error:     ctxErr.Error(),
 			},
 		})
-		return ctxErr
+		return true, ctxErr
 	}
 
 	outputChars := len([]rune(output))
@@ -171,7 +181,96 @@ func (r *agentRun) executeToolCall(ctx context.Context, stepNum, idx int, tc llm
 		},
 	})
 
-	return r.ctxMgr.AddToolResult(callID, toolName, output)
+	return isErr, r.ctxMgr.AddToolResult(callID, toolName, output)
+}
+
+func (r *agentRun) recordToolOutcome(tc llm.ToolCall, isErr bool) bool {
+	if !isErr {
+		r.lastFailedSig = ""
+		r.consecutiveFailures = 0
+		return false
+	}
+	sig := canonicalToolCallKey(tc.Function.Name, tc.Function.Arguments)
+	if sig == r.lastFailedSig {
+		r.consecutiveFailures++
+	} else {
+		r.lastFailedSig = sig
+		r.consecutiveFailures = 1
+	}
+	return r.maxRepeatedFailures > 0 && r.consecutiveFailures >= r.maxRepeatedFailures
+}
+
+func (r *agentRun) skipRemainingToolCalls(stepNum int, remaining []llm.ToolCall) error {
+	for _, tc := range remaining {
+		output := fmt.Sprintf("tool skipped (%s): stopped due to repeated tool failure limit (%d)",
+			tc.Function.Name, r.maxRepeatedFailures)
+		_ = r.tracer.Write(trace.Event{
+			RunID: r.runID,
+			Step:  stepNum,
+			Type:  trace.EventToolCall,
+			ToolCall: &trace.ToolCallData{
+				CallID:      tc.ID,
+				Name:        tc.Function.Name,
+				Arguments:   tc.Function.Arguments,
+				Output:      output,
+				OutputChars: len([]rune(output)),
+				Skipped:     true,
+			},
+		})
+		if err := r.ctxMgr.AddToolResult(tc.ID, tc.Function.Name, output); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// normalizeToolCallIDs 在 Assistant 消息进入历史前统一裁剪并补齐空 ID（同时避免同批碰撞），
+// 确保执行、skipped 补齐、Trace 与 Session 共享完全一致的 call_id。
+func normalizeToolCallIDs(stepNum int, calls []llm.ToolCall) {
+	if len(calls) == 0 {
+		return
+	}
+	used := make(map[string]bool, len(calls))
+	for i := range calls {
+		calls[i].ID = strings.TrimSpace(calls[i].ID)
+		if calls[i].ID != "" {
+			used[calls[i].ID] = true
+		}
+	}
+	for i := range calls {
+		if calls[i].ID != "" {
+			continue
+		}
+		for seq := i + 1; ; seq++ {
+			candidate := fmt.Sprintf("call_%d_%d", stepNum, seq)
+			if !used[candidate] {
+				calls[i].ID = candidate
+				used[candidate] = true
+				break
+			}
+		}
+	}
+}
+
+// canonicalToolCallKey 将同工具同参数规范化为稳定签名：
+// 合法 JSON 递归按键排序并去空白，空参数归一为 "{}"，非法 JSON 保留去空白原文。
+func canonicalToolCallKey(name, rawArgs string) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return name + "\x00{}"
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err == nil {
+		var trailing any
+		if err := dec.Decode(&trailing); err == io.EOF {
+			if normalized, err := json.Marshal(parsed); err == nil {
+				return name + "\x00" + string(normalized)
+			}
+		}
+	}
+	return name + "\x00" + trimmed
 }
 
 func (r *agentRun) invokeTool(ctx context.Context, name, rawArgs string) (output string, isErr bool, err error) {

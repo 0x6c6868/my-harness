@@ -52,6 +52,8 @@ go run ./cmd/harness \
 | `--model` | `deepseek-chat` | 模型名称（覆盖 `HARNESS_MODEL`） |
 | `--temperature` | `0.2` | 采样温度 `0~2`（覆盖 `HARNESS_TEMPERATURE`） |
 | `--max-steps` | `15` | 最大循环步数（覆盖 `HARNESS_MAX_STEPS`） |
+| `--max-repeated-failures` | `3` | 同工具同参数（JSON 规范化）连续失败停止阈值（覆盖 `HARNESS_MAX_REPEATED_FAILURES`） |
+| `--long-running` | `false` | 开启长任务模式：读取工作区 `progress.json` 快照或引导初始化，按一次一个功能推进 |
 | `--timeout` | `2m` | 单次运行总超时（覆盖 `HARNESS_TIMEOUT`） |
 | `--debug` | `false` | 将格式化 HTTP 请求与原始响应 JSON 输出到 stderr |
 

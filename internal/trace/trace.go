@@ -59,12 +59,14 @@ type CompactionData struct {
 
 // RunStartData 记录一次运行的初始配置（严禁包含 API Key 等敏感信息）。
 type RunStartData struct {
-	Prompt      string   `json:"prompt"`
-	Model       string   `json:"model"`
-	Temperature float64  `json:"temperature,omitempty"`
-	MaxSteps    int      `json:"max_steps"`
-	WorkDir     string   `json:"work_dir,omitempty"`
-	Tools       []string `json:"tools,omitempty"`
+	Prompt              string   `json:"prompt"`
+	Model               string   `json:"model"`
+	Temperature         float64  `json:"temperature,omitempty"`
+	MaxSteps            int      `json:"max_steps"`
+	MaxRepeatedFailures int      `json:"max_repeated_failures,omitempty"`
+	LongRunning         bool     `json:"long_running,omitempty"`
+	WorkDir             string   `json:"work_dir,omitempty"`
+	Tools               []string `json:"tools,omitempty"`
 }
 
 // LLMCallData 记录单轮模型请求的入参、出参、Token 用量与错误。
@@ -87,6 +89,7 @@ type ToolCallData struct {
 	OutputChars int    `json:"output_chars"`
 	Truncated   bool   `json:"truncated,omitempty"`
 	IsError     bool   `json:"is_error"`
+	Skipped     bool   `json:"skipped,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
 

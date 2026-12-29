@@ -127,20 +127,25 @@ func (s *Session) validateHistory() error {
 	return s.compaction().Validate(s.History)
 }
 
-// SaveTurn 只提交正常完成或耗尽步数的轮次。返回值表示是否实际写入。
+// SaveTurn 只提交正常完成、耗尽步数或触发连续重复失败保护的轮次。返回值表示是否实际写入。
 func (store Store) SaveTurn(s *Session, res loop.AgentResult, runErr error) (bool, error) {
 	next := *s
 	next.History = res.History
 	next.LastError = ""
 	switch res.StopReason {
 	case loop.StopCompleted:
-	case loop.StopMaxSteps:
+	case loop.StopMaxSteps, loop.StopRepeatedFailure:
 		next.LastError = loop.ErrMaxStepsReached.Error()
+		stopNote := "[stopped: max_steps limit reached]"
+		if res.StopReason == loop.StopRepeatedFailure {
+			next.LastError = loop.ErrRepeatedFailure.Error()
+			stopNote = "[stopped: repeated tool failure limit reached]"
+		}
 		if runErr != nil {
 			next.LastError = runErr.Error()
 		}
-		// 工具结果后补齐 assistant，下一轮才可直接追加 user。
-		next.History = append(slices.Clip(res.History), llm.Message{Role: llm.RoleAssistant, Content: "[stopped: max_steps limit reached]"})
+		// 工具结果（含 skipped 补齐）后补齐 assistant，下一轮才可直接追加 user。
+		next.History = append(slices.Clip(res.History), llm.Message{Role: llm.RoleAssistant, Content: stopNote})
 	default:
 		return false, nil
 	}

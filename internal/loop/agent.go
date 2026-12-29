@@ -18,6 +18,9 @@ type Agent struct {
 }
 
 func NewAgent(client llm.Client, opts Options) *Agent {
+	if opts.MaxRepeatedFailures <= 0 {
+		opts.MaxRepeatedFailures = config.DefaultMaxRepeatedFailures
+	}
 	if opts.MaxContextTokens <= 0 {
 		opts.MaxContextTokens = config.DefaultMaxContextTokens
 	}
@@ -46,9 +49,7 @@ func (agent *Agent) RunPrompt(ctx context.Context, prompt string) (AgentResult, 
 // RunTurn 在调用方提供的历史上追加并执行一轮。
 func (agent *Agent) RunTurn(ctx context.Context, mgr *ctxmgr.Manager, prompt string) (AgentResult, error) {
 	ctxOpts := agent.resolveContextOptions("")
-	mgr.AddUserMessage(prompt)
-
-	return agent.executeRun(ctx, prompt, agent.opts.Model, agent.opts.Temperature, mgr, ctxOpts, nil)
+	return agent.executeRun(ctx, prompt, mgr.HistoryLen(), true, agent.opts.Model, agent.opts.Temperature, mgr, ctxOpts, nil)
 }
 
 // Run 兼容直接传入 ChatRequest 的调用方式，并接入 ctxmgr、工具分发与 Trace 日志。
@@ -56,6 +57,7 @@ func (a *Agent) Run(ctx context.Context, req llm.ChatRequest) (AgentResult, erro
 	var systemParts []string
 	var nonSystem []llm.Message
 	var lastUserPrompt string
+	lastUserIdx := -1
 
 	for _, msg := range req.Messages {
 		if msg.Role == llm.RoleSystem {
@@ -66,6 +68,7 @@ func (a *Agent) Run(ctx context.Context, req llm.ChatRequest) (AgentResult, erro
 		}
 		if msg.Role == llm.RoleUser {
 			lastUserPrompt = msg.Content
+			lastUserIdx = len(nonSystem)
 		}
 		nonSystem = append(nonSystem, msg)
 	}
@@ -77,6 +80,9 @@ func (a *Agent) Run(ctx context.Context, req llm.ChatRequest) (AgentResult, erro
 			return AgentResult{RunResult: RunResult{StopReason: StopError}}, err
 		}
 	}
+	if lastUserIdx < 0 {
+		lastUserIdx = mgr.HistoryLen()
+	}
 
 	model := req.Model
 	if strings.TrimSpace(model) == "" {
@@ -87,18 +93,32 @@ func (a *Agent) Run(ctx context.Context, req llm.ChatRequest) (AgentResult, erro
 		temp = a.opts.Temperature
 	}
 
-	return a.executeRun(ctx, lastUserPrompt, model, temp, mgr, ctxOpts, req.Tools)
+	return a.executeRun(ctx, lastUserPrompt, lastUserIdx, false, model, temp, mgr, ctxOpts, req.Tools)
 }
 
 func (a *Agent) executeRun(
 	ctx context.Context,
 	prompt string,
+	turnStart int,
+	addPrompt bool,
 	model string,
 	temperature float64,
 	mgr *ctxmgr.Manager,
 	ctxOpts ctxmgr.Options,
 	fallbackTools []llm.ToolSpec,
 ) (AgentResult, error) {
+	cleanup, err := a.prepareLongRunning(mgr, prompt, turnStart, fallbackTools)
+	if err != nil {
+		return AgentResult{
+			RunResult:  RunResult{StopReason: StopError},
+			History:    mgr.History(),
+			Compaction: mgr.Compaction(),
+		}, err
+	}
+	defer cleanup()
+	if addPrompt {
+		mgr.AddUserMessage(prompt)
+	}
 	runID := a.opts.Trace.RunID()
 	if runID == "" {
 		runID = trace.NewRunID()
@@ -110,17 +130,18 @@ func (a *Agent) executeRun(
 	}
 
 	run := &agentRun{
-		runID:            runID,
-		client:           a.client,
-		model:            model,
-		temperature:      temperature,
-		ctxMgr:           mgr,
-		tools:            a.opts.Tools,
-		fallbackTools:    fallbackTools,
-		tracer:           a.opts.Trace,
-		maxToolChars:     maxToolChars,
-		maxContextTokens: a.opts.MaxContextTokens,
-		thresholdTokens:  int(math.Ceil(float64(a.opts.MaxContextTokens) * a.opts.CompactThreshold)),
+		runID:               runID,
+		client:              a.client,
+		model:               model,
+		temperature:         temperature,
+		ctxMgr:              mgr,
+		tools:               a.opts.Tools,
+		fallbackTools:       fallbackTools,
+		tracer:              a.opts.Trace,
+		maxToolChars:        maxToolChars,
+		maxContextTokens:    a.opts.MaxContextTokens,
+		thresholdTokens:     int(math.Ceil(float64(a.opts.MaxContextTokens) * a.opts.CompactThreshold)),
+		maxRepeatedFailures: a.opts.MaxRepeatedFailures,
 	}
 
 	_ = run.tracer.Write(trace.Event{
@@ -128,12 +149,14 @@ func (a *Agent) executeRun(
 		Step:  0,
 		Type:  trace.EventRunStart,
 		RunStart: &trace.RunStartData{
-			Prompt:      prompt,
-			Model:       model,
-			Temperature: temperature,
-			MaxSteps:    a.opts.MaxSteps,
-			WorkDir:     a.opts.WorkDir,
-			Tools:       run.toolNames(),
+			Prompt:              prompt,
+			Model:               model,
+			Temperature:         temperature,
+			MaxSteps:            a.opts.MaxSteps,
+			MaxRepeatedFailures: a.opts.MaxRepeatedFailures,
+			LongRunning:         a.opts.LongRunning,
+			WorkDir:             a.opts.WorkDir,
+			Tools:               run.toolNames(),
 		},
 	})
 

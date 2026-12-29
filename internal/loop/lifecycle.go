@@ -15,15 +15,19 @@ import (
 type StopReason string
 
 const (
-	StopCompleted   StopReason = "completed"
-	StopMaxSteps    StopReason = "max_steps"
-	StopTimeout     StopReason = "timeout"
-	StopInterrupted StopReason = "interrupted"
-	StopError       StopReason = "error"
+	StopCompleted       StopReason = "completed"
+	StopMaxSteps        StopReason = "max_steps"
+	StopRepeatedFailure StopReason = "repeated_failure"
+	StopTimeout         StopReason = "timeout"
+	StopInterrupted     StopReason = "interrupted"
+	StopError           StopReason = "error"
 )
 
 // ErrMaxStepsReached 表示循环在未自然结束前达到了配置的最大步数上限。
 var ErrMaxStepsReached = errors.New("loop: max steps reached")
+
+// ErrRepeatedFailure 表示同工具同参数连续失败达到阈值，循环立即停止。
+var ErrRepeatedFailure = errors.New("loop: repeated tool failure limit reached")
 
 // ErrOutputTruncated 表示模型因达到最大输出长度被截断（finish_reason=length），不能视为正常完成。
 var ErrOutputTruncated = errors.New("loop: model output truncated (finish_reason=length)")
@@ -41,17 +45,19 @@ type RunResult struct {
 
 // Options 控制单次运行的生命周期边界与依赖装配。
 type Options struct {
-	MaxSteps         int
-	MaxContextTokens int
-	CompactThreshold float64
-	Timeout          time.Duration
-	Model            string
-	Temperature      float64
-	SystemPrompt     string
-	WorkDir          string
-	Tools            *tools.Registry
-	Context          ctxmgr.Options
-	Trace            *trace.Writer
+	MaxSteps            int
+	MaxRepeatedFailures int
+	MaxContextTokens    int
+	CompactThreshold    float64
+	Timeout             time.Duration
+	Model               string
+	Temperature         float64
+	SystemPrompt        string
+	WorkDir             string
+	LongRunning         bool
+	Tools               *tools.Registry
+	Context             ctxmgr.Options
+	Trace               *trace.Writer
 }
 
 // RunWithLifecycle 在明确的最大步数、超时与外部取消（如 Ctrl+C）守卫下执行多步循环。
@@ -93,6 +99,8 @@ func RunWithLifecycle(parent context.Context, opts Options, stepFn StepFunc) (Ru
 			reason := StopError
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				reason = classifyContextErr(ctxErr)
+			} else if errors.Is(err, ErrRepeatedFailure) {
+				reason = StopRepeatedFailure
 			}
 			return RunResult{Steps: steps, StopReason: reason, Duration: time.Since(start)}, err
 		}

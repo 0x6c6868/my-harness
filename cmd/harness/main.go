@@ -29,6 +29,7 @@ type cliOptions struct {
 	cfg                          config.Config
 	prompt                       string
 	debug                        bool
+	longRunning                  bool
 	sessionID                    string
 	resume, modelSet, workDirSet bool
 }
@@ -113,16 +114,18 @@ func runCLI(ctx context.Context, args []string) int {
 	}
 
 	agent := loop.NewAgent(client, loop.Options{
-		MaxSteps:         opts.cfg.MaxSteps,
-		MaxContextTokens: opts.cfg.MaxContextTokens,
-		CompactThreshold: opts.cfg.CompactThreshold,
-		Timeout:          opts.cfg.Timeout,
-		Model:            opts.cfg.Model,
-		Temperature:      opts.cfg.Temperature,
-		SystemPrompt:     sess.SystemPrompt,
-		WorkDir:          opts.cfg.WorkDir,
-		Tools:            registry,
-		Trace:            tracer,
+		MaxSteps:            opts.cfg.MaxSteps,
+		MaxRepeatedFailures: opts.cfg.MaxRepeatedFailures,
+		MaxContextTokens:    opts.cfg.MaxContextTokens,
+		CompactThreshold:    opts.cfg.CompactThreshold,
+		Timeout:             opts.cfg.Timeout,
+		Model:               opts.cfg.Model,
+		Temperature:         opts.cfg.Temperature,
+		SystemPrompt:        sess.SystemPrompt,
+		WorkDir:             opts.cfg.WorkDir,
+		LongRunning:         opts.longRunning,
+		Tools:               registry,
+		Trace:               tracer,
 	})
 
 	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
@@ -158,9 +161,11 @@ func parseCLI(args []string) (cliOptions, bool) {
 	fs.StringVar(&cfg.SessionDir, "session-dir", cfg.SessionDir, "session directory (overrides HARNESS_SESSION_DIR)")
 
 	fs.BoolVar(&opts.debug, "debug", false, "print formatted HTTP request and raw response JSON to stderr")
+	fs.BoolVar(&opts.longRunning, "long-running", false, "enable long-running task mode backed by workspace progress.json")
 	fs.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
 	fs.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
+	fs.IntVar(&cfg.MaxRepeatedFailures, "max-repeated-failures", cfg.MaxRepeatedFailures, "consecutive identical tool failure limit (overrides HARNESS_MAX_REPEATED_FAILURES)")
 	fs.IntVar(&cfg.MaxContextTokens, "max-context-tokens", cfg.MaxContextTokens, "context window in tokens (overrides HARNESS_MAX_CONTEXT_TOKENS)")
 	fs.Float64Var(&cfg.CompactThreshold, "compact-threshold", cfg.CompactThreshold, "compaction threshold (0, 1] (overrides HARNESS_COMPACT_THRESHOLD)")
 	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "overall run timeout, e.g. 30s, 2m (overrides HARNESS_TIMEOUT)")
@@ -184,7 +189,7 @@ func parseCLI(args []string) (cliOptions, bool) {
 
 	opts.prompt = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if opts.prompt == "" {
-		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--max-context-tokens N] [--compact-threshold F] [--timeout D] <prompt>")
+		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--long-running] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--max-repeated-failures N] [--max-context-tokens N] [--compact-threshold F] [--timeout D] <prompt>")
 		return opts, false
 	}
 	opts.cfg = cfg
@@ -239,6 +244,9 @@ func reportRunError(cfg config.Config, res loop.AgentResult, tracePath string, e
 		return 124
 	case res.StopReason == loop.StopMaxSteps || errors.Is(err, loop.ErrMaxStepsReached):
 		fmt.Fprintf(os.Stderr, "\n[max_steps] reached limit %d (%s)%s\n", cfg.MaxSteps, elapsed, traceSuffix)
+		return 1
+	case res.StopReason == loop.StopRepeatedFailure || errors.Is(err, loop.ErrRepeatedFailure):
+		fmt.Fprintf(os.Stderr, "\n[repeated_failure] %v (%s)%s\n", err, elapsed, traceSuffix)
 		return 1
 	default:
 		fmt.Fprintf(os.Stderr, "chat error (%s): %v%s\n", res.StopReason, err, traceSuffix)

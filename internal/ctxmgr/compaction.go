@@ -48,18 +48,20 @@ type CompactionInput struct {
 	PreviousSummary string
 	Groups          [][]llm.Message
 	system          string
-	tail            [][]llm.Message
+	snapshotContent string
+	snapshotBefore  int
+	tail            []indexedGroup
 }
 
 // Preview 用与 Build 一致的规则预估压后请求，失败时无需回滚游标。
 func (in CompactionInput) Preview(summary string) []llm.Message {
-	return assemble(in.system, summary, in.tail)
+	return assemble(in.system, summary, in.snapshotContent, in.snapshotBefore, in.tail)
 }
 
 // Compact 只负责按原子组切分和提交。摘要器由调用方注入，成功前不动原始状态。
 func (m *Manager) Compact(thresholdTokens int, emergency bool, summarize func(CompactionInput) (string, error)) error {
 	view := m.truncated(m.history[m.compactedCount:])
-	groups := splitAtomicGroups(view)
+	groups := splitIndexedGroups(view, m.compactedCount)
 	keep := 2
 	if emergency {
 		keep = 1
@@ -73,7 +75,7 @@ func (m *Manager) Compact(thresholdTokens int, emergency bool, summarize func(Co
 	if !emergency {
 		used := 0
 		for i := len(groups) - 1; i >= 0; i-- {
-			used += estimateMessages(groups[i])
+			used += estimateMessages(groups[i].messages)
 			if used > thresholdTokens/4 {
 				break
 			}
@@ -85,10 +87,12 @@ func (m *Manager) Compact(thresholdTokens int, emergency bool, summarize func(Co
 	}
 	// 原子组数与消息数不同，游标必须按原始消息计数。
 	count, total := 0, 0
+	oldGroups := make([][]llm.Message, 0, cut)
 	for i, group := range groups {
-		total += len(group)
+		total += len(group.messages)
 		if i < cut {
-			count += len(group)
+			count += len(group.messages)
+			oldGroups = append(oldGroups, group.messages)
 		}
 	}
 	if total != len(view) {
@@ -96,9 +100,11 @@ func (m *Manager) Compact(thresholdTokens int, emergency bool, summarize func(Co
 	}
 	summary, err := summarize(CompactionInput{
 		PreviousSummary: m.summary,
-		Groups:          groups[:cut],
+		Groups:          oldGroups,
 		system:          m.systemPrompt,
-		tail:            selectRecentGroups(groups[cut:], m.opts.MaxHistoryChars),
+		snapshotContent: m.snapshotContent,
+		snapshotBefore:  m.snapshotBefore,
+		tail:            selectRecentGroups(groups[cut:], m.historyCharBudget()),
 	})
 	if err != nil {
 		return err

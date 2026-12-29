@@ -122,3 +122,93 @@ func TestCompactionTailBudgetAndRollback(t *testing.T) {
 		t.Fatalf("emergency compaction: %+v %v", m.Compaction(), err)
 	}
 }
+
+func TestWorkspaceSnapshotPlacementAndCompaction(t *testing.T) {
+	const snap = "<workspace_progress>\n{\"goal\":\"demo\"}\n</workspace_progress>"
+	m := New(Options{SystemPrompt: "sys"})
+
+	// 1. 有历史但无摘要：快照前置合并到本轮用户输入副本（无多余确认消息），原始历史不改。
+	m.AddUserMessage("turn1")
+	m.AddAssistantMessage(llm.Message{Content: "ans1"})
+	m.SetWorkspaceSnapshot(snap, m.HistoryLen())
+	m.AddUserMessage("turn2")
+
+	view := m.Build()
+	wantMerged := snap + "\n\nturn2"
+	if len(view) != 4 || view[0].Role != llm.RoleSystem || view[1].Content != "turn1" ||
+		view[2].Content != "ans1" || view[3].Role != llm.RoleUser || view[3].Content != wantMerged {
+		t.Fatalf("unexpected view before compaction: %+v", view)
+	}
+	// 运行内追加工具调用后，快照保持在原位，后续消息追加在后。
+	m.AddAssistantMessage(llm.Message{ToolCalls: []llm.ToolCall{{ID: "c1"}}})
+	if err := m.AddToolResult("c1", "read_file", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	view = m.Build()
+	if len(view) != 6 || view[3].Content != wantMerged || view[4].Role != llm.RoleAssistant || view[5].Role != llm.RoleTool {
+		t.Fatalf("snapshot moved after appending tool messages: %+v", view)
+	}
+
+	// 2. 压缩仅压掉本轮之前历史：快照不进摘要输入，Preview==Build，压后仍在摘要之后并合并本轮输入。
+	var preview []llm.Message
+	err := m.Compact(10, false, func(in CompactionInput) (string, error) {
+		for _, g := range in.Groups {
+			for _, msg := range g {
+				if strings.Contains(msg.Content, "workspace_progress") {
+					t.Fatalf("snapshot leaked into compaction input: %+v", msg)
+				}
+			}
+		}
+		preview = in.Preview("摘要1")
+		return "摘要1", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view = m.Build()
+	if !reflect.DeepEqual(preview, view) || len(view) != 6 ||
+		view[1].Content != "<conversation_summary>\n摘要1\n</conversation_summary>" ||
+		view[2].Role != llm.RoleAssistant || view[3].Content != wantMerged {
+		t.Fatalf("unexpected view after compaction before anchor: preview=%+v view=%+v", preview, view)
+	}
+
+	// 3. 应急压缩跨过本轮用户输入，仅剩工具原子组：快照以独立 user 保持在摘要之后、工具组之前。
+	err = m.Compact(10, true, func(in CompactionInput) (string, error) {
+		preview = in.Preview("摘要2")
+		return "摘要2", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view = m.Build()
+	if !reflect.DeepEqual(preview, view) || len(view) != 6 ||
+		!strings.Contains(view[1].Content, "摘要2") || view[2].Role != llm.RoleAssistant ||
+		view[3].Role != llm.RoleUser || view[3].Content != snap ||
+		view[4].Role != llm.RoleAssistant || len(view[4].ToolCalls) != 1 || view[5].Role != llm.RoleTool {
+		t.Fatalf("unexpected view after compaction past anchor: preview=%+v view=%+v", preview, view)
+	}
+
+	// 4. 滑窗跨过锚点同样保持快照可见；原始历史与用户原文未被改写，清理快照后恢复普通视图。
+	win := New(Options{SystemPrompt: "sys", MaxHistoryChars: 1})
+	win.SetWorkspaceSnapshot(snap, 0)
+	win.AddUserMessage("turn1")
+	win.AddAssistantMessage(llm.Message{ToolCalls: []llm.ToolCall{{ID: "c1"}}})
+	_ = win.AddToolResult("c1", "read_file", "ok")
+	if wv := win.Build(); len(wv) != 4 || wv[1].Role != llm.RoleUser || wv[1].Content != snap || wv[2].Role != llm.RoleAssistant {
+		t.Fatalf("sliding window lost snapshot: %+v", wv)
+	}
+	for _, msg := range m.History() {
+		if strings.Contains(msg.Content, "workspace_progress") {
+			t.Fatalf("snapshot leaked into raw history: %+v", msg)
+		}
+	}
+	if m.History()[2].Content != "turn2" {
+		t.Fatalf("user prompt modified: %q", m.History()[2].Content)
+	}
+	m.ClearWorkspaceSnapshot()
+	for _, msg := range m.Build() {
+		if strings.Contains(msg.Content, "workspace_progress") {
+			t.Fatalf("snapshot remained after ClearWorkspaceSnapshot: %+v", msg)
+		}
+	}
+}

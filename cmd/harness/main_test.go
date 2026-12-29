@@ -15,6 +15,7 @@ import (
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
 	"github.com/0x6c6868/my-harness/internal/session"
+	"github.com/0x6c6868/my-harness/internal/trace"
 )
 
 func TestSessionCLI(t *testing.T) {
@@ -229,5 +230,180 @@ func TestSessionCLICompactionAndResume(t *testing.T) {
 	if attempts[1].MaxTokens == 0 || !strings.Contains(attempts[2].Messages[1].Content, "应急摘要") ||
 		s.Turns[4].Steps != 1 || s.Turns[4].Usage.TotalTokens != 20 || s.Compaction.CompactedCount != 8 {
 		t.Fatal("HTTP overflow recovery consumed an extra step or missed the summary")
+	}
+}
+
+func setTestCLIEnv(t *testing.T, serverURL, sessDir, wd, tracePath string) {
+	t.Helper()
+	for k, v := range map[string]string{
+		"PROVIDER": "openai", "BASE_URL": serverURL, "API_KEY": "test", "SESSION_DIR": sessDir,
+		"WORKDIR": wd, "MODEL": "offline", "MAX_STEPS": "5", "TRACE_FILE": tracePath,
+		"MAX_CONTEXT_TOKENS": "128000", "COMPACT_THRESHOLD": "0.8", "TIMEOUT": "5s", "TEMPERATURE": "0.2",
+		"MAX_REPEATED_FAILURES": "3",
+	} {
+		t.Setenv("HARNESS_"+k, v)
+	}
+}
+
+func TestCLILongRunningEndToEnd(t *testing.T) {
+	requests := make(chan llm.ChatRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		requests <- req
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == llm.RoleUser && last.Content == "init task" {
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"w1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"progress.json\",\"content\":\"{\\\"goal\\\":\\\"demo\\\",\\\"status\\\":\\\"in_progress\\\"}\"}"}}]},"finish_reason":"tool_calls"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"total_tokens":10}}`)
+	}))
+	defer server.Close()
+
+	sessDir, wd := t.TempDir(), t.TempDir()
+	setTestCLIEnv(t, server.URL, sessDir, wd, "")
+
+	// 1. 首次 --long-running：无 progress.json，引导模型用 write_file 初始化。
+	if code := runCLI(t.Context(), []string{"--long-running", "init task"}); code != 0 {
+		t.Fatalf("init exit %d, want 0", code)
+	}
+	reqInit1, reqInit2 := <-requests, <-requests
+	if !strings.Contains(reqInit1.Messages[0].Content, "write_file") || strings.Contains(reqInit2.Messages[1].Content, "<workspace_progress") {
+		t.Fatalf("unexpected init requests: %+v", reqInit1.Messages)
+	}
+	entries, err := os.ReadDir(sessDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("sessions: %v %v", entries, err)
+	}
+	id := strings.TrimSuffix(entries[0].Name(), ".json")
+
+	// 2. 续跑 --long-running：快照前置合并到本轮用户输入副本中，且不落盘到 Session。
+	if code := runCLI(t.Context(), []string{"--session", id, "--long-running", "next feature"}); code != 0 {
+		t.Fatalf("resume exit %d, want 0", code)
+	}
+	reqResume := <-requests
+	lastMsg := reqResume.Messages[len(reqResume.Messages)-1]
+	if lastMsg.Role != llm.RoleUser || !strings.Contains(lastMsg.Content, `"goal":"demo"`) || !strings.HasSuffix(lastMsg.Content, "\n\nnext feature") {
+		t.Fatalf("snapshot not merged before current user prompt: %+v", reqResume.Messages)
+	}
+	sessRaw, err := os.ReadFile(filepath.Join(sessDir, id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(sessRaw, []byte("<workspace_progress")) || bytes.Contains(sessRaw, []byte("[Long-Running Task Mode]")) {
+		t.Fatalf("temporary snapshot or long-running guidance leaked into session file:\n%s", sessRaw)
+	}
+
+	// 3. 损坏与过大 progress.json 均提前报错且保留原文件；普通模式忽略损坏文件。
+	progressPath := filepath.Join(wd, "progress.json")
+	if err := os.WriteFile(progressPath, []byte("{corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := runCLI(t.Context(), []string{"--session", id, "--long-running", "continue"}); code != 1 || len(requests) != 0 {
+		t.Fatalf("corrupted progress: code=%d reqs=%d", code, len(requests))
+	}
+	if got, _ := os.ReadFile(progressPath); string(got) != "{corrupted" {
+		t.Fatalf("corrupted file modified: %q", got)
+	}
+	if code := runCLI(t.Context(), []string{"--session", id, "normal turn"}); code != 0 {
+		t.Fatalf("normal mode exit %d, want 0", code)
+	}
+	<-requests
+
+	huge := `{"goal":"` + strings.Repeat("大", 900) + `"}`
+	if err := os.WriteFile(progressPath, []byte(huge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := runCLI(t.Context(), []string{"--session", id, "--long-running", "--max-context-tokens", "1000", "continue"}); code != 1 || len(requests) != 0 {
+		t.Fatalf("oversized progress: code=%d reqs=%d", code, len(requests))
+	}
+}
+
+func TestCLIRepeatedFailureSaveAndManualResume(t *testing.T) {
+	turn := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		turn++
+		switch turn {
+		case 1:
+			// 包含空 ID、碰撞 ID "call_1_1" 与同批第 3 个待跳过调用：验证规范化 ID、熔断与 Session 保存重载。
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[
+				{"id":"","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"missing.txt\"}"}},
+				{"id":"call_1_1","type":"function","function":{"name":"read_file","arguments":"{ \"path\" : \"missing.txt\" }"}},
+				{"id":"","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"should_not_exist.txt\",\"content\":\"nope\"}"}}
+			]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":15}}`)
+		case 2:
+			// 手动续跑后计数重置：再失败 1 次（< 2）允许继续完成。
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[
+				{"id":"r1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"missing.txt\"}"}}
+			]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":10}}`)
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"resumed ok"},"finish_reason":"stop"}],"usage":{"total_tokens":8}}`)
+		}
+	}))
+	defer server.Close()
+
+	sessDir, wd := t.TempDir(), t.TempDir()
+	tracePath := filepath.Join(t.TempDir(), "rf.jsonl")
+	setTestCLIEnv(t, server.URL, sessDir, wd, tracePath)
+	t.Setenv("HARNESS_MAX_REPEATED_FAILURES", "5")
+
+	if code := runCLI(t.Context(), []string{"--max-repeated-failures", "2", "read missing"}); code != 1 {
+		t.Fatalf("repeated failure exit %d, want 1", code)
+	}
+	if _, err := os.Stat(filepath.Join(wd, "should_not_exist.txt")); !os.IsNotExist(err) {
+		t.Fatal("skipped write_file in same batch was unexpectedly executed")
+	}
+
+	entries, err := os.ReadDir(sessDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("sessions: %v %v", entries, err)
+	}
+	id := strings.TrimSuffix(entries[0].Name(), ".json")
+	store := session.Store{Dir: sessDir}
+	s, err := store.Load(id)
+	if err != nil {
+		t.Fatalf("load session after empty-ID repeated_failure: %v", err)
+	}
+	if s.Status != loop.StopRepeatedFailure || s.LastError == "" || len(s.History) != 6 ||
+		s.History[1].ToolCalls[0].ID != "call_1_2" || s.History[1].ToolCalls[2].ID != "call_1_3" ||
+		s.History[4].ToolCallID != "call_1_3" || !strings.Contains(s.History[4].Content, "skipped") ||
+		s.History[5].Role != llm.RoleAssistant {
+		t.Fatalf("unexpected saved session: %+v", s)
+	}
+
+	traceBytes, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawSkipped, sawStop bool
+	for _, line := range bytes.Split(bytes.TrimSpace(traceBytes), []byte("\n")) {
+		var ev trace.Event
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == trace.EventToolCall && ev.ToolCall != nil && ev.ToolCall.CallID == "call_1_3" && ev.ToolCall.Skipped {
+			sawSkipped = true
+		}
+		if ev.Type == trace.EventRunEnd && ev.RunEnd != nil && ev.RunEnd.StopReason == "repeated_failure" {
+			sawStop = true
+		}
+	}
+	if !sawSkipped || !sawStop {
+		t.Fatalf("trace missing skipped=%v or repeated_failure=%v", sawSkipped, sawStop)
+	}
+
+	if code := runCLI(t.Context(), []string{"--session", id, "--max-repeated-failures", "2", "try again"}); code != 0 {
+		t.Fatalf("manual resume exit %d, want 0", code)
+	}
+	if s, err = store.Load(id); err != nil || s.Status != loop.StopCompleted || s.TurnCount != 2 || s.LastError != "" {
+		t.Fatalf("unexpected resumed session: %+v err=%v", s, err)
 	}
 }

@@ -169,3 +169,44 @@ func TestRenameFailureCleansTemp(t *testing.T) {
 		t.Fatal(files, err)
 	}
 }
+
+func TestSessionRepeatedFailureSaveAndReload(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	s := New("fix bug", "system")
+	s.Model, s.WorkDir = "offline", store.Dir
+	history := []llm.Message{
+		{Role: llm.RoleUser, Content: "fix bug"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c1"}, {ID: "c2"}}},
+		{Role: llm.RoleTool, ToolCallID: "c1", Name: "run_shell", Content: "exit status 1"},
+		{Role: llm.RoleTool, ToolCallID: "c2", Name: "read_file", Content: "tool skipped (read_file): stopped due to repeated tool failure limit (3)"},
+	}
+	res := loop.AgentResult{
+		RunResult:  loop.RunResult{StopReason: loop.StopRepeatedFailure, Steps: 2},
+		History:    history,
+		Compaction: ctxmgr.CompactionState{Summary: "压缩摘要", CompactedCount: 1},
+		RunID:      "run_rf",
+	}
+	ok, err := store.SaveTurn(s, res, loop.ErrRepeatedFailure)
+	if !ok || err != nil {
+		t.Fatalf("SaveTurn failed: ok=%v err=%v", ok, err)
+	}
+	loaded, err := store.Load(s.ID)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if loaded.Status != loop.StopRepeatedFailure ||
+		!strings.Contains(loaded.LastError, "repeated tool failure") ||
+		loaded.Compaction == nil || loaded.Compaction.Summary != "压缩摘要" ||
+		len(loaded.History) != 5 ||
+		loaded.History[4].Role != llm.RoleAssistant ||
+		!strings.Contains(loaded.History[4].Content, "repeated tool failure") {
+		t.Fatalf("unexpected loaded session: %+v", loaded)
+	}
+	mgr, err := loaded.Context()
+	if err != nil {
+		t.Fatalf("Context restore failed: %v", err)
+	}
+	if mgr.Compaction() != res.Compaction {
+		t.Fatalf("compaction not restored: %+v", mgr.Compaction())
+	}
+}

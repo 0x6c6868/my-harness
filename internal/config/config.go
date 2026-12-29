@@ -10,25 +10,27 @@ import (
 )
 
 const (
-	DefaultMaxContextTokens = 128000
-	DefaultCompactThreshold = 0.8
+	DefaultMaxContextTokens    = 128000
+	DefaultCompactThreshold    = 0.8
+	DefaultMaxRepeatedFailures = 3
 )
 
 // Config 保存单次 Agent 运行所需的全部配置。
 // Provider 用于区分协议实现（默认 "deepseek"，兼容 OpenAI 协议，后续可扩展 "anthropic" / "gemini" 等）。
 type Config struct {
-	Provider         string
-	BaseURL          string
-	APIKey           string
-	Model            string
-	Temperature      float64
-	MaxSteps         int
-	MaxContextTokens int
-	CompactThreshold float64
-	Timeout          time.Duration
-	WorkDir          string
-	TraceFile        string
-	SessionDir       string
+	Provider            string
+	BaseURL             string
+	APIKey              string
+	Model               string
+	Temperature         float64
+	MaxSteps            int
+	MaxRepeatedFailures int
+	MaxContextTokens    int
+	CompactThreshold    float64
+	Timeout             time.Duration
+	WorkDir             string
+	TraceFile           string
+	SessionDir          string
 }
 
 // Default 返回一组安全、可直接用于本地开发的默认配置（默认指向 DeepSeek，不含密钥）。
@@ -39,16 +41,17 @@ func Default() Config {
 		sessions = filepath.Join(home, ".my-harness", "sessions")
 	}
 	return Config{
-		SessionDir:       sessions,
-		Provider:         "deepseek",
-		BaseURL:          "https://api.deepseek.com/v1",
-		Model:            "deepseek-chat",
-		Temperature:      0.2,
-		MaxSteps:         15,
-		MaxContextTokens: DefaultMaxContextTokens,
-		CompactThreshold: DefaultCompactThreshold,
-		Timeout:          2 * time.Minute,
-		WorkDir:          wd,
+		SessionDir:          sessions,
+		Provider:            "deepseek",
+		BaseURL:             "https://api.deepseek.com/v1",
+		Model:               "deepseek-chat",
+		Temperature:         0.2,
+		MaxSteps:            15,
+		MaxRepeatedFailures: DefaultMaxRepeatedFailures,
+		MaxContextTokens:    DefaultMaxContextTokens,
+		CompactThreshold:    DefaultCompactThreshold,
+		Timeout:             2 * time.Minute,
+		WorkDir:             wd,
 	}
 }
 
@@ -60,6 +63,7 @@ func Default() Config {
 //   - HARNESS_MODEL (默认 deepseek-chat)
 //   - HARNESS_TEMPERATURE (默认 0.2，范围 0~2)
 //   - HARNESS_MAX_STEPS (默认 15)
+//   - HARNESS_MAX_REPEATED_FAILURES (默认 3)
 //   - HARNESS_MAX_CONTEXT_TOKENS (默认 128000)
 //   - HARNESS_COMPACT_THRESHOLD (默认 0.8)
 //   - HARNESS_TIMEOUT (默认 2m，支持 Go duration 如 30s / 2m)
@@ -98,6 +102,13 @@ func FromEnv() Config {
 		}
 	}
 	// 无法解析时保留非法值，让 CLI 仍可覆盖，最终由 Validate 统一报错。
+	if v := strings.TrimSpace(os.Getenv("HARNESS_MAX_REPEATED_FAILURES")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			n = 0
+		}
+		cfg.MaxRepeatedFailures = n
+	}
 	if v := strings.TrimSpace(os.Getenv("HARNESS_MAX_CONTEXT_TOKENS")); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil {
@@ -151,6 +162,9 @@ func (c Config) Validate() error {
 	}
 	if c.MaxSteps <= 0 {
 		return errors.New("config: max_steps must be > 0")
+	}
+	if c.MaxRepeatedFailures <= 0 {
+		return errors.New("config: max_repeated_failures must be > 0")
 	}
 	if c.MaxContextTokens <= 0 {
 		return errors.New("config: max_context_tokens must be > 0")
