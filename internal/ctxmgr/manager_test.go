@@ -147,3 +147,110 @@ func TestManager_AlwaysKeepsAtLeastLatestGroup(t *testing.T) {
 		t.Fatalf("unexpected latest message: %+v", built[1])
 	}
 }
+
+func TestMemoryPlacementBudgetAndNonLeak(t *testing.T) {
+	mgr := New(Options{
+		SystemPrompt:    "base system",
+		MaxHistoryChars: 100,
+	})
+	mgr.AddUserMessage("old user message")
+	mgr.AddAssistantMessage(llm.Message{Role: llm.RoleAssistant, Content: "old assistant reply"})
+	mgr.AddUserMessage("latest question")
+
+	if err := mgr.RestoreCompaction(CompactionState{Summary: "short summary", CompactedCount: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	memBlock := "<global_memory>\n- Prefer concise Go\n</global_memory>"
+	mgr.SetMemory(memBlock)
+
+	built := mgr.Build()
+	if len(built) < 6 {
+		t.Fatalf("unexpected built messages: %+v", built)
+	}
+	if built[0].Role != llm.RoleSystem || built[0].Content != "base system" {
+		t.Fatalf("system prompt must stay pure and untrusted memory must not get system role: %+v", built[0])
+	}
+	if built[1].Role != llm.RoleUser || built[1].Content != memBlock {
+		t.Fatalf("memory must appear as user reference right after system: %+v", built[1])
+	}
+	if built[2].Role != llm.RoleAssistant {
+		t.Fatalf("expected assistant separator between memory and summary: %+v", built[2])
+	}
+	if built[3].Role != llm.RoleUser || !strings.Contains(built[3].Content, "<conversation_summary>") {
+		t.Fatalf("summary must appear after memory: %+v", built[3])
+	}
+	for i := 1; i < len(built); i++ {
+		if built[i].Role == llm.RoleUser && built[i-1].Role == llm.RoleUser {
+			t.Fatalf("consecutive user messages at %d: %+v", i, built)
+		}
+		if built[i].Role == llm.RoleAssistant && built[i-1].Role == llm.RoleAssistant {
+			t.Fatalf("consecutive assistant messages at %d: %+v", i, built)
+		}
+	}
+
+	if mgr.SystemPrompt() != "base system" {
+		t.Fatalf("base system prompt mutated: %q", mgr.SystemPrompt())
+	}
+	for _, h := range mgr.History() {
+		if strings.Contains(h.Content, "<global_memory>") {
+			t.Fatalf("memory leaked into raw history: %+v", h)
+		}
+	}
+
+	mgr.AddAssistantMessage(llm.Message{Role: llm.RoleAssistant, Content: "latest reply"})
+	mgr.AddUserMessage("next question")
+	if err := mgr.Compact(50, true, func(in CompactionInput) (string, error) {
+		for _, g := range in.Groups {
+			for _, m := range g {
+				if strings.Contains(m.Content, "<global_memory>") {
+					t.Fatalf("memory leaked into compaction input groups: %+v", m)
+				}
+			}
+		}
+		preview := in.Preview("merged summary")
+		if len(preview) < 2 || preview[0].Role != llm.RoleSystem || preview[1].Role != llm.RoleUser || preview[1].Content != memBlock {
+			t.Fatalf("compaction preview missing memory budget: %+v", preview)
+		}
+		return "merged summary", nil
+	}); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+
+	mgr.SetMemory("")
+	for _, m := range mgr.Build() {
+		if strings.Contains(m.Content, "<global_memory>") {
+			t.Fatalf("SetMemory(\"\") did not remove memory from Build output: %+v", m)
+		}
+	}
+
+	// 若紧随记忆之后已是 assistant（例如无摘要且滑窗仅保留最新 assistant），不额外插合成 assistant 避免连续 assistant。
+	assistOnly := New(Options{SystemPrompt: "base system", MaxHistoryChars: 10})
+	assistOnly.AddUserMessage("very old user prompt")
+	assistOnly.AddAssistantMessage(llm.Message{Role: llm.RoleAssistant, Content: "latest assistant"})
+	assistOnly.SetMemory(memBlock)
+	aoBuilt := assistOnly.Build()
+	if len(aoBuilt) != 3 || aoBuilt[0].Role != llm.RoleSystem || aoBuilt[1].Role != llm.RoleUser || aoBuilt[2].Role != llm.RoleAssistant || aoBuilt[2].Content != "latest assistant" {
+		t.Fatalf("unexpected build when history starts with assistant: %+v", aoBuilt)
+	}
+}
+
+func TestPrefixByTokensMatchesEstimate(t *testing.T) {
+	text := "hello world 你好世界 123456789 记忆截断测试"
+	for limit := 0; limit <= EstimateTextTokens(text)+2; limit++ {
+		got := PrefixByTokens(text, limit)
+		if !strings.HasPrefix(text, got) {
+			t.Fatalf("limit=%d: %q is not a prefix", limit, got)
+		}
+		if est := EstimateTextTokens(got); est > limit {
+			t.Fatalf("limit=%d: prefix %q estimated %d > %d", limit, got, est, limit)
+		}
+		if len(got) < len(text) {
+			// 再多取一个 rune 应超出 limit，证明是单遍最长前缀。
+			rest := []rune(text[len(got):])
+			if nextEst := EstimateTextTokens(got + string(rest[0])); nextEst <= limit {
+				t.Fatalf("limit=%d: prefix %q was not maximal (next est=%d)", limit, got, nextEst)
+			}
+		}
+	}
+}

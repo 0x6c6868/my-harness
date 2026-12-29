@@ -48,6 +48,7 @@ type CompactionInput struct {
 	PreviousSummary string
 	Groups          [][]llm.Message
 	system          string
+	memoryContent   string
 	snapshotContent string
 	snapshotBefore  int
 	tail            []indexedGroup
@@ -55,7 +56,7 @@ type CompactionInput struct {
 
 // Preview 用与 Build 一致的规则预估压后请求，失败时无需回滚游标。
 func (in CompactionInput) Preview(summary string) []llm.Message {
-	return assemble(in.system, summary, in.snapshotContent, in.snapshotBefore, in.tail)
+	return assemble(in.system, in.memoryContent, summary, in.snapshotContent, in.snapshotBefore, in.tail)
 }
 
 // Compact 只负责按原子组切分和提交。摘要器由调用方注入，成功前不动原始状态。
@@ -102,6 +103,7 @@ func (m *Manager) Compact(thresholdTokens int, emergency bool, summarize func(Co
 		PreviousSummary: m.summary,
 		Groups:          oldGroups,
 		system:          m.systemPrompt,
+		memoryContent:   m.memoryContent,
 		snapshotContent: m.snapshotContent,
 		snapshotBefore:  m.snapshotBefore,
 		tail:            selectRecentGroups(groups[cut:], m.historyCharBudget()),

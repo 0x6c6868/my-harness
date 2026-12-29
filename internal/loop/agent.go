@@ -107,6 +107,12 @@ func (a *Agent) executeRun(
 	ctxOpts ctxmgr.Options,
 	fallbackTools []llm.ToolSpec,
 ) (AgentResult, error) {
+	origMemory := mgr.Memory()
+	if strings.TrimSpace(a.opts.Memory) != "" {
+		mgr.SetMemory(a.opts.Memory)
+	}
+	defer mgr.SetMemory(origMemory)
+
 	cleanup, err := a.prepareLongRunning(mgr, prompt, turnStart, fallbackTools)
 	if err != nil {
 		return AgentResult{

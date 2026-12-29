@@ -20,6 +20,25 @@ func EstimateTextTokens(text string) int {
 	return (ascii+2)/3 + other
 }
 
+// PrefixByTokens 按与 EstimateTextTokens 一致的估算规则单遍截取不超过 maxTokens 的最长前缀。
+func PrefixByTokens(text string, maxTokens int) string {
+	if maxTokens <= 0 {
+		return ""
+	}
+	ascii, other := 0, 0
+	for i, ch := range text {
+		if ch < utf8.RuneSelf {
+			ascii++
+		} else {
+			other++
+		}
+		if (ascii+2)/3+other > maxTokens {
+			return text[:i]
+		}
+	}
+	return text
+}
+
 // EstimateTokens 同时计入工具声明的名称、说明和完整参数 Schema。
 func EstimateTokens(req llm.ChatRequest) int {
 	total := estimateMessages(req.Messages)

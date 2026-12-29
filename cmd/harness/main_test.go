@@ -407,3 +407,160 @@ func TestCLIRepeatedFailureSaveAndManualResume(t *testing.T) {
 		t.Fatalf("unexpected resumed session: %+v err=%v", s, err)
 	}
 }
+
+func TestCLIDreamCrossProjectInjectionIsolationAndCompaction(t *testing.T) {
+	requests := make(chan llm.ChatRequest, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		requests <- req
+		last := req.Messages[len(req.Messages)-1].Content
+		answer := "ok"
+		switch {
+		case strings.Contains(req.Messages[0].Content, "全局长期记忆整理者"):
+			answer = "# Global Memory\n- Prefer concise Go code.\n- Always verify with go test."
+		case req.MaxTokens > 0 && strings.Contains(req.Messages[0].Content, "将已有摘要与历史合并成一份摘要"):
+			answer = "压缩摘要正文"
+		case strings.Contains(last, "project1"):
+			answer = "recorded project1 preference"
+		}
+		fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`, answer)
+	}))
+	defer server.Close()
+
+	sessDirA := t.TempDir()
+	sessDirB := t.TempDir()
+	project1 := t.TempDir()
+	project2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project1, "progress.json"), []byte(`{"goal":"project1-only","status":"in_progress"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTestCLIEnv(t, server.URL, sessDirA, project1, "")
+
+	// 1. 冲突参数被拒绝，且不发起请求。
+	for _, badArgs := range [][]string{
+		{"--dream", "unexpected prompt"},
+		{"--dream", "--session", "abc"},
+		{"--dream", "--long-running"},
+	} {
+		if code := runCLI(t.Context(), badArgs); code != 2 || len(requests) != 0 {
+			t.Fatalf("args %v: code=%d reqs=%d, want code=2 reqs=0", badArgs, code, len(requests))
+		}
+	}
+
+	// 2. 在 project1 中执行普通任务：尚无 MEMORY.md，不注入记忆，写入 sessDirA 会话 1。
+	if code := runCLI(t.Context(), []string{"--workdir", project1, "project1 task: prefer concise Go"}); code != 0 {
+		t.Fatalf("project1 run failed: %d", code)
+	}
+	req1 := <-requests
+	if strings.Contains(req1.Messages[0].Content, "<global_memory>") {
+		t.Fatalf("unexpected memory before dream: %q", req1.Messages[0].Content)
+	}
+
+	// 3. 手动执行 --dream（无需 prompt、Session ID 或 project workdir）：直接调模型、不带工具、不创建新会话。
+	if code := runCLI(t.Context(), []string{"--dream", "--session-dir", sessDirA}); code != 0 {
+		t.Fatalf("dream exit %d, want 0", code)
+	}
+	dreamReq := <-requests
+	if len(dreamReq.Tools) != 0 || !strings.Contains(dreamReq.Messages[1].Content, "project1 task") {
+		t.Fatalf("unexpected dream request: tools=%d body=%q", len(dreamReq.Tools), dreamReq.Messages[1].Content)
+	}
+	if _, err := os.Stat(filepath.Join(sessDirA, "MEMORY.md")); err != nil {
+		t.Fatalf("MEMORY.md missing after dream: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(sessDirA, "dream_state.json")); err != nil {
+		t.Fatalf("dream_state.json missing after dream: %v", err)
+	}
+
+	// 4. 再次执行 --dream：无增量零请求。
+	if code := runCLI(t.Context(), []string{"--dream", "--session-dir", sessDirA}); code != 0 || len(requests) != 0 {
+		t.Fatalf("second dream: code=%d reqs=%d, want code=0 reqs=0", code, len(requests))
+	}
+
+	// 5. 切换到 project2（同一 sessDirA，不传 --session）：新建会话，跨项目注入 MEMORY.md（作为低权限 user 参考，不进 system），且不读取 project1 的 progress.json。
+	p2Turn1 := strings.Repeat("材", 2000) + " project2 task"
+	if code := runCLI(t.Context(), []string{"--workdir", project2, "--session-dir", sessDirA, p2Turn1}); code != 0 {
+		t.Fatalf("project2 run failed: %d", code)
+	}
+	req2 := <-requests
+	if len(req2.Messages) != 4 || req2.Messages[0].Role != llm.RoleSystem || req2.Messages[0].Content != defaultSystemPrompt {
+		t.Fatalf("project2 system prompt must stay pure without untrusted memory: %+v", req2.Messages)
+	}
+	if req2.Messages[1].Role != llm.RoleUser || !strings.Contains(req2.Messages[1].Content, "<global_memory>") || !strings.Contains(req2.Messages[1].Content, "Prefer concise Go code.") {
+		t.Fatalf("global memory not injected as low-privilege user reference after system: %+v", req2.Messages[1])
+	}
+	if req2.Messages[2].Role != llm.RoleAssistant || req2.Messages[3].Role != llm.RoleUser || strings.Contains(req2.Messages[3].Content, "project1-only") {
+		t.Fatalf("unexpected message sequence or project1 progress leaked into project2: %+v", req2.Messages)
+	}
+
+	// 验证 sessDirA 恰好有 2 个会话文件，且会话文件内不落盘 MEMORY.md 内容。
+	var sessIDs []string
+	entries, err := os.ReadDir(sessDirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") && e.Name() != "dream_state.json" {
+			sessIDs = append(sessIDs, strings.TrimSuffix(e.Name(), ".json"))
+			raw, err := os.ReadFile(filepath.Join(sessDirA, e.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte("<global_memory>")) || bytes.Contains(raw, []byte("Prefer concise Go code.")) {
+				t.Fatalf("global memory leaked into session file %s:\n%s", e.Name(), raw)
+			}
+		}
+	}
+	if len(sessIDs) != 2 {
+		t.Fatalf("expected 2 sessions in sessDirA, got %v", sessIDs)
+	}
+
+	// 6. 在带 MEMORY.md 的会话中触发压缩：摘要请求不含 memory，主请求将 memory 置于系统后、摘要前，且不污染 Session。
+	storeA := session.Store{Dir: sessDirA}
+	var p2ID string
+	for _, id := range sessIDs {
+		s, err := storeA.Load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.WorkDir == project2 {
+			p2ID = id
+		}
+	}
+	if p2ID == "" {
+		t.Fatal("project2 session not found")
+	}
+	if code := runCLI(t.Context(), []string{"--session", p2ID, "--session-dir", sessDirA, "--workdir", project2, "--max-context-tokens", "4096", "--compact-threshold", "0.5", "continue project2"}); code != 0 {
+		t.Fatalf("compaction run with memory failed: %d", code)
+	}
+	sumReq := <-requests
+	mainReq := <-requests
+	if strings.Contains(sumReq.Messages[1].Content, "<global_memory>") {
+		t.Fatalf("memory leaked into compaction summary request: %q", sumReq.Messages[1].Content)
+	}
+	if len(mainReq.Messages) < 5 ||
+		mainReq.Messages[0].Role != llm.RoleSystem || mainReq.Messages[0].Content != defaultSystemPrompt ||
+		mainReq.Messages[1].Role != llm.RoleUser || !strings.Contains(mainReq.Messages[1].Content, "<global_memory>") ||
+		mainReq.Messages[2].Role != llm.RoleAssistant ||
+		mainReq.Messages[3].Role != llm.RoleUser || !strings.Contains(mainReq.Messages[3].Content, "<conversation_summary>") {
+		t.Fatalf("unexpected ordering with memory + compaction: %+v", mainReq.Messages)
+	}
+	p2Sess, err := storeA.Load(p2ID)
+	if err != nil || p2Sess.Compaction == nil || strings.Contains(p2Sess.Compaction.Summary, "<global_memory>") {
+		t.Fatalf("compaction state invalid or polluted: %+v err=%v", p2Sess, err)
+	}
+
+	// 7. --session-dir 隔离：切换到 sessDirB 时不注入 sessDirA 的 MEMORY.md。
+	if code := runCLI(t.Context(), []string{"--workdir", project2, "--session-dir", sessDirB, "isolated run"}); code != 0 {
+		t.Fatalf("isolated run failed: %d", code)
+	}
+	isoReq := <-requests
+	for _, m := range isoReq.Messages {
+		if strings.Contains(m.Content, "<global_memory>") || strings.Contains(m.Content, "Prefer concise Go code.") {
+			t.Fatalf("sessDirA memory leaked into isolated sessDirB: %+v", isoReq.Messages)
+		}
+	}
+}

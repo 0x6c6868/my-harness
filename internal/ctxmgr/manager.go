@@ -32,6 +32,7 @@ type Options struct {
 //  3. 历史裁剪以不可拆分的「原子组」为单位，确保 assistant(tool_calls) 与对应 tool 结果成对出现。
 type Manager struct {
 	systemPrompt    string
+	memoryContent   string
 	history         []llm.Message
 	summary         string
 	compactedCount  int // 已摘要的原始消息数，始终落在原子组边界。
@@ -61,6 +62,16 @@ func (m *Manager) SystemPrompt() string {
 // SetSystemPrompt 更新独立的系统提示词，不影响已有历史消息。
 func (m *Manager) SetSystemPrompt(prompt string) {
 	m.systemPrompt = prompt
+}
+
+// Memory 返回当前临时注入的全局记忆参考文本。
+func (m *Manager) Memory() string {
+	return m.memoryContent
+}
+
+// SetMemory 设置仅在组装请求时临时注入的全局记忆参考（置于基础 System 后、摘要与历史之前，不写入历史、摘要或 Session）。
+func (m *Manager) SetMemory(content string) {
+	m.memoryContent = content
 }
 
 // SetWorkspaceSnapshot 设置仅在组装请求时临时注入的工作区数据快照（不写入历史、摘要或 Session）。
@@ -129,18 +140,18 @@ func (m *Manager) History() []llm.Message {
 	return out
 }
 
-// Build 依次拼接原始 System Prompt、可选的滚动摘要、按原子组滑窗的未压缩历史，以及可选的临时工作区数据快照。
+// Build 依次拼接原始 System Prompt、可选的全局记忆参考、可选的滚动摘要、按原子组滑窗的未压缩历史，以及可选的临时工作区数据快照。
 func (m *Manager) Build() []llm.Message {
 	groups := splitIndexedGroups(m.truncated(m.history[m.compactedCount:]), m.compactedCount)
 	budget := m.historyCharBudget()
-	return assemble(m.systemPrompt, m.summary, m.snapshotContent, m.snapshotBefore, selectRecentGroups(groups, budget))
+	return assemble(m.systemPrompt, m.memoryContent, m.summary, m.snapshotContent, m.snapshotBefore, selectRecentGroups(groups, budget))
 }
 
 func (m *Manager) historyCharBudget() int {
-	if m.opts.MaxHistoryChars < 0 || m.snapshotContent == "" {
+	if m.opts.MaxHistoryChars < 0 || (m.snapshotContent == "" && m.memoryContent == "") {
 		return m.opts.MaxHistoryChars
 	}
-	remaining := m.opts.MaxHistoryChars - len([]rune(m.snapshotContent))
+	remaining := m.opts.MaxHistoryChars - len([]rune(m.snapshotContent)) - len([]rune(m.memoryContent))
 	if remaining < 0 {
 		return 0
 	}
@@ -171,12 +182,12 @@ type indexedGroup struct {
 	messages   []llm.Message
 }
 
-func assemble(system, summary, snapshot string, snapshotBefore int, groups []indexedGroup) []llm.Message {
+func assemble(system, memory, summary, snapshot string, snapshotBefore int, groups []indexedGroup) []llm.Message {
 	totalMsgs := 0
 	for _, g := range groups {
 		totalMsgs += len(g.messages)
 	}
-	result := make([]llm.Message, 0, totalMsgs+4)
+	result := make([]llm.Message, 0, totalMsgs+6)
 	if system != "" {
 		result = append(result, llm.Message{Role: llm.RoleSystem, Content: system})
 	}
@@ -191,23 +202,22 @@ func assemble(system, summary, snapshot string, snapshotBefore int, groups []ind
 		}
 	}
 	beforeGroups, afterGroups := groups[:splitIdx], groups[splitIdx:]
+	hasFollowingUser := nextRoleIsUser(beforeGroups, snapshot, afterGroups)
 
+	// 全局记忆仅作为低权限 user 参考置于基础 System 后、摘要与历史之前，绝不赋予 system 角色。
+	if memory != "" {
+		result = append(result, llm.Message{Role: llm.RoleUser, Content: memory})
+		if summary != "" || hasFollowingUser {
+			result = append(result, llm.Message{Role: llm.RoleAssistant, Content: "已了解全局记忆参考。"})
+		}
+	}
 	if summary != "" {
 		result = append(result, llm.Message{
 			Role:    llm.RoleUser,
 			Content: "<conversation_summary>\n" + summary + "\n</conversation_summary>",
 		})
 		// 以滑窗后的实际后续消息为准，避免连续 user；确认消息不进入原始历史。
-		nextIsUser := false
-		switch {
-		case len(beforeGroups) > 0:
-			nextIsUser = beforeGroups[0].messages[0].Role == llm.RoleUser
-		case snapshot != "":
-			nextIsUser = true
-		case len(afterGroups) > 0:
-			nextIsUser = afterGroups[0].messages[0].Role == llm.RoleUser
-		}
-		if nextIsUser {
+		if hasFollowingUser {
 			result = append(result, llm.Message{Role: llm.RoleAssistant, Content: "已了解历史摘要。"})
 		}
 	}
@@ -230,6 +240,19 @@ func assemble(system, summary, snapshot string, snapshotBefore int, groups []ind
 		result = append(result, g.messages...)
 	}
 	return result
+}
+
+func nextRoleIsUser(beforeGroups []indexedGroup, snapshot string, afterGroups []indexedGroup) bool {
+	switch {
+	case len(beforeGroups) > 0:
+		return beforeGroups[0].messages[0].Role == llm.RoleUser
+	case snapshot != "":
+		return true
+	case len(afterGroups) > 0:
+		return afterGroups[0].messages[0].Role == llm.RoleUser
+	default:
+		return false
+	}
 }
 
 // splitIndexedGroups 将扁平消息切片划分为不可拆分的原子组，并记录每组在原始历史中的起始索引：

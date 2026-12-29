@@ -15,6 +15,7 @@ import (
 	"github.com/0x6c6868/my-harness/internal/config"
 	"github.com/0x6c6868/my-harness/internal/llm"
 	"github.com/0x6c6868/my-harness/internal/loop"
+	"github.com/0x6c6868/my-harness/internal/memory"
 	"github.com/0x6c6868/my-harness/internal/session"
 	"github.com/0x6c6868/my-harness/internal/tools"
 	"github.com/0x6c6868/my-harness/internal/trace"
@@ -30,6 +31,7 @@ type cliOptions struct {
 	prompt                       string
 	debug                        bool
 	longRunning                  bool
+	dream                        bool
 	sessionID                    string
 	resume, modelSet, workDirSet bool
 }
@@ -50,21 +52,23 @@ func runCLI(ctx context.Context, args []string) int {
 
 	store := session.Store{Dir: opts.cfg.SessionDir}
 	var sess *session.Session
-	if opts.resume {
-		loaded, err := store.Load(opts.sessionID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "load session %q: %v\n", opts.sessionID, err)
-			return 1
+	if !opts.dream {
+		if opts.resume {
+			loaded, err := store.Load(opts.sessionID)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "load session %q: %v\n", opts.sessionID, err)
+				return 1
+			}
+			sess = loaded
+			if !opts.modelSet {
+				opts.cfg.Model = sess.Model
+			}
+			if !opts.workDirSet {
+				opts.cfg.WorkDir = sess.WorkDir
+			}
+		} else {
+			sess = session.New(opts.prompt, defaultSystemPrompt)
 		}
-		sess = loaded
-		if !opts.modelSet {
-			opts.cfg.Model = sess.Model
-		}
-		if !opts.workDirSet {
-			opts.cfg.WorkDir = sess.WorkDir
-		}
-	} else {
-		sess = session.New(opts.prompt, defaultSystemPrompt)
 	}
 	if err := opts.cfg.Validate(); err != nil {
 		fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
@@ -74,6 +78,20 @@ func runCLI(ctx context.Context, args []string) int {
 		fmt.Fprintln(os.Stderr, "configuration error: session directory is required")
 		return 2
 	}
+	client, err := newLLMClient(opts.cfg, opts.debug)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "init llm client: %v\n", err)
+		return 1
+	}
+
+	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if opts.dream {
+		return runDream(sigCtx, client, opts.cfg)
+	}
+
 	mgr, err := sess.Context()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "restore session: %v\n", err)
@@ -85,12 +103,6 @@ func runCLI(ctx context.Context, args []string) int {
 		return 1
 	}
 	opts.cfg.WorkDir = workDir
-
-	client, err := newLLMClient(opts.cfg, opts.debug)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "init llm client: %v\n", err)
-		return 1
-	}
 
 	registry, err := tools.NewDefaultRegistry(opts.cfg.WorkDir)
 	if err != nil {
@@ -113,6 +125,12 @@ func runCLI(ctx context.Context, args []string) int {
 		}()
 	}
 
+	memContent, _, err := (memory.Store{Dir: memory.DirForSessionDir(opts.cfg.SessionDir)}).Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load memory: %v\n", err)
+		return 1
+	}
+
 	agent := loop.NewAgent(client, loop.Options{
 		MaxSteps:            opts.cfg.MaxSteps,
 		MaxRepeatedFailures: opts.cfg.MaxRepeatedFailures,
@@ -122,15 +140,12 @@ func runCLI(ctx context.Context, args []string) int {
 		Model:               opts.cfg.Model,
 		Temperature:         opts.cfg.Temperature,
 		SystemPrompt:        sess.SystemPrompt,
+		Memory:              memory.FormatForPrompt(memContent),
 		WorkDir:             opts.cfg.WorkDir,
 		LongRunning:         opts.longRunning,
 		Tools:               registry,
 		Trace:               tracer,
 	})
-
-	// 监听 Ctrl+C (SIGINT) 与 SIGTERM，中断时立即取消正在进行的请求并优雅退出。
-	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	sess.Model, sess.WorkDir, sess.Tools = opts.cfg.Model, opts.cfg.WorkDir, registry.Names()
 	result, err := agent.RunTurn(sigCtx, mgr, opts.prompt)
@@ -153,6 +168,43 @@ func runCLI(ctx context.Context, args []string) int {
 	return 0
 }
 
+func runDream(ctx context.Context, client llm.Client, cfg config.Config) int {
+	dreamCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+
+	res, err := memory.Dream(dreamCtx, client, memory.DreamOptions{
+		SessionDir:       cfg.SessionDir,
+		Model:            cfg.Model,
+		Temperature:      cfg.Temperature,
+		MaxContextTokens: cfg.MaxContextTokens,
+		WarnWriter:       os.Stderr,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, context.Canceled):
+			fmt.Fprintf(os.Stderr, "\n[interrupted] dream stopped cleanly after %d batch(es)\n", res.Batches)
+			return 130
+		case errors.Is(err, context.DeadlineExceeded):
+			fmt.Fprintf(os.Stderr, "\n[timeout] dream exceeded %s after %d batch(es)\n", cfg.Timeout, res.Batches)
+			return 124
+		default:
+			fmt.Fprintf(os.Stderr, "dream error: %v\n", err)
+			return 1
+		}
+	}
+
+	if res.Batches == 0 {
+		fmt.Println("dream: up to date (no new turns)")
+		return 0
+	}
+	memDir := memory.DirForSessionDir(cfg.SessionDir)
+	fmt.Printf("dream: consolidated batches=%d turns=%d | tokens: prompt=%d completion=%d total=%d\nmemory: %s\nstate: %s\n",
+		res.Batches, res.ProcessedTurns,
+		res.Usage.PromptTokens, res.Usage.CompletionTokens, res.Usage.TotalTokens,
+		filepath.Join(memDir, memory.MemoryFileName), filepath.Join(memDir, memory.DreamStateFileName))
+	return 0
+}
+
 func parseCLI(args []string) (cliOptions, bool) {
 	cfg := config.FromEnv()
 	var opts cliOptions
@@ -162,6 +214,7 @@ func parseCLI(args []string) (cliOptions, bool) {
 
 	fs.BoolVar(&opts.debug, "debug", false, "print formatted HTTP request and raw response JSON to stderr")
 	fs.BoolVar(&opts.longRunning, "long-running", false, "enable long-running task mode backed by workspace progress.json")
+	fs.BoolVar(&opts.dream, "dream", false, "consolidate incremental global sessions into MEMORY.md")
 	fs.StringVar(&cfg.Model, "model", cfg.Model, "model name (overrides HARNESS_MODEL)")
 	fs.Float64Var(&cfg.Temperature, "temperature", cfg.Temperature, "sampling temperature 0~2 (overrides HARNESS_TEMPERATURE)")
 	fs.IntVar(&cfg.MaxSteps, "max-steps", cfg.MaxSteps, "maximum loop steps (overrides HARNESS_MAX_STEPS)")
@@ -188,8 +241,15 @@ func parseCLI(args []string) (cliOptions, bool) {
 	})
 
 	opts.prompt = strings.TrimSpace(strings.Join(fs.Args(), " "))
-	if opts.prompt == "" {
+	if opts.dream {
+		if opts.prompt != "" || opts.resume || opts.longRunning {
+			fmt.Fprintln(os.Stderr, "Usage: harness --dream [--session-dir DIR] [--model M] [--temperature T] [--max-context-tokens N] [--timeout D] [--debug]")
+			fmt.Fprintln(os.Stderr, "error: --dream cannot be combined with a prompt, --session, or --long-running")
+			return opts, false
+		}
+	} else if opts.prompt == "" {
 		fmt.Fprintln(os.Stderr, "Usage: harness [--session ID] [--session-dir DIR] [--long-running] [--debug] [--workdir DIR] [--trace PATH] [--model M] [--temperature T] [--max-steps N] [--max-repeated-failures N] [--max-context-tokens N] [--compact-threshold F] [--timeout D] <prompt>")
+		fmt.Fprintln(os.Stderr, "       harness --dream [--session-dir DIR] [--model M] [--temperature T] [--max-context-tokens N] [--timeout D] [--debug]")
 		return opts, false
 	}
 	opts.cfg = cfg

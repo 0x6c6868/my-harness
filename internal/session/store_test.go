@@ -168,6 +168,11 @@ func TestRenameFailureCleansTemp(t *testing.T) {
 	if files, err := os.ReadDir(store.Dir); err != nil || len(files) != 1 || !files[0].IsDir() {
 		t.Fatal(files, err)
 	}
+	for _, badName := range []string{"", ".", "..", "../escape.json", "sub/file.json"} {
+		if err := WriteFileAtomic(store.Dir, badName, []byte("x")); err == nil {
+			t.Fatalf("WriteFileAtomic should reject invalid filename %q", badName)
+		}
+	}
 }
 
 func TestSessionRepeatedFailureSaveAndReload(t *testing.T) {

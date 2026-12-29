@@ -65,24 +65,25 @@ func (store Store) Load(id string) (*Session, error) {
 	return &s, nil
 }
 
-func (store Store) save(s *Session) error {
-	if err := store.check(s.ID); err != nil {
+// WriteFileAtomic 在同目录创建临时文件并 Sync/Close 后原子重命名，失败时自动清理临时文件。
+func WriteFileAtomic(dir, filename string, data []byte) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("directory is required")
+	}
+	if filename == "" || filename == "." || filename == ".." || filepath.Base(filename) != filename {
+		return fmt.Errorf("invalid filename %q", filename)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := s.validate(s.ID); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(store.Dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(store.Dir, ".session-*.tmp")
+	f, err := os.CreateTemp(dir, "."+filename+".*.tmp")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err = enc.Encode(s); err == nil {
+	tmpName := f.Name()
+	defer os.Remove(tmpName)
+
+	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
@@ -92,5 +93,19 @@ func (store Store) save(s *Session) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), filepath.Join(store.Dir, s.ID+".json"))
+	return os.Rename(tmpName, filepath.Join(dir, filename))
+}
+
+func (store Store) save(s *Session) error {
+	if err := store.check(s.ID); err != nil {
+		return err
+	}
+	if err := s.validate(s.ID); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(store.Dir, s.ID+".json", append(data, '\n'))
 }

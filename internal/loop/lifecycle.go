@@ -53,6 +53,7 @@ type Options struct {
 	Model               string
 	Temperature         float64
 	SystemPrompt        string
+	Memory              string
 	WorkDir             string
 	LongRunning         bool
 	Tools               *tools.Registry

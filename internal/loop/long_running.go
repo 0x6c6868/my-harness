@@ -102,6 +102,7 @@ func (a *Agent) prepareLongRunning(
 			toolSpecs = a.opts.Tools.Specs()
 		}
 		base := ctxmgr.New(ctxmgr.Options{SystemPrompt: effectiveSystem})
+		base.SetMemory(mgr.Memory())
 		base.SetWorkspaceSnapshot(snapshot, 0)
 		if prompt != "" {
 			base.AddUserMessage(prompt)
