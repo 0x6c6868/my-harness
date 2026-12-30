@@ -215,3 +215,73 @@ func TestSessionRepeatedFailureSaveAndReload(t *testing.T) {
 		t.Fatalf("compaction not restored: %+v", mgr.Compaction())
 	}
 }
+
+func TestSessionCacheUsagePersistenceAndLegacyCompatibility(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+
+	// 1. 旧 Session JSON 不含 prompt_cache_hit_tokens / prompt_cache_miss_tokens：加载后置为 -1（不可用），原 token 保持不变。
+	legacyID := "legacy_day12"
+	legacyJSON := `{
+		"version": 1,
+		"id": "legacy_day12",
+		"title": "legacy",
+		"model": "deepseek-chat",
+		"workdir": "/tmp",
+		"system_prompt": "sys",
+		"status": "completed",
+		"turn_count": 1,
+		"turns": [{
+			"turn_index": 1,
+			"run_id": "run_legacy",
+			"status": "completed",
+			"steps": 1,
+			"usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}
+		}],
+		"history": [
+			{"role": "user", "content": "hi"},
+			{"role": "assistant", "content": "hello"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(store.Dir, legacyID+".json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.Load(legacyID)
+	if err != nil {
+		t.Fatalf("Load legacy session failed: %v", err)
+	}
+	wantLegacy := llm.Usage{
+		PromptTokens: 50, CompletionTokens: 10, TotalTokens: 60,
+		PromptCacheHitTokens: llm.CacheTokensUnavailable, PromptCacheMissTokens: llm.CacheTokensUnavailable,
+	}
+	if loaded.Turns[0].Usage != wantLegacy || loaded.Turns[0].Usage.HasCacheUsage() {
+		t.Fatalf("legacy usage = %+v, want %+v", loaded.Turns[0].Usage, wantLegacy)
+	}
+
+	// 2. 新轮次保存显式 0 命中与正常命中：只落盘原始计数（不落盘百分比），重载后精确还原。
+	res2 := loop.AgentResult{
+		RunResult:  loop.RunResult{StopReason: loop.StopCompleted, Steps: 1},
+		RunID:      "run_day13",
+		TotalUsage: llm.Usage{PromptTokens: 100, CompletionTokens: 20, TotalTokens: 120, PromptCacheHitTokens: 0, PromptCacheMissTokens: 100},
+		History: append(loaded.History,
+			llm.Message{Role: llm.RoleUser, Content: "next"},
+			llm.Message{Role: llm.RoleAssistant, Content: "done"},
+		),
+	}
+	if ok, err := store.SaveTurn(loaded, res2, nil); !ok || err != nil {
+		t.Fatalf("SaveTurn failed: ok=%v err=%v", ok, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(store.Dir, legacyID+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("hit_rate")) || bytes.Contains(raw, []byte("cache_rate")) {
+		t.Fatalf("persisted session JSON must only store raw counts, not rates:\n%s", raw)
+	}
+	reloaded, err := store.Load(legacyID)
+	if err != nil {
+		t.Fatalf("reload session failed: %v", err)
+	}
+	if reloaded.Turns[0].Usage != wantLegacy || reloaded.Turns[1].Usage != res2.TotalUsage {
+		t.Fatalf("reloaded turns usage mismatch: t0=%+v t1=%+v", reloaded.Turns[0].Usage, reloaded.Turns[1].Usage)
+	}
+}

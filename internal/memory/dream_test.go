@@ -624,3 +624,67 @@ func TestDreamBudget128kBoundaryAndRollingShrink(t *testing.T) {
 		t.Fatalf("expected dynamic rolling shrink to produce 3 batches, got %+v", resRoll)
 	}
 }
+
+func TestDreamCacheUsageAggregation(t *testing.T) {
+	// 1. 多批次混合：Batch 1 有效命中，Batch 2 缺失缓存，Batch 3 显式 0 命中。
+	dir := t.TempDir()
+	saveSyntheticSession(t, dir, "sess_cache", time.Now().UTC(), [][]llm.Message{
+		{{Role: llm.RoleUser, Content: "T1:" + strings.Repeat("甲", 260)}, {Role: llm.RoleAssistant, Content: "ok1"}},
+		{{Role: llm.RoleUser, Content: "T2:" + strings.Repeat("乙", 260)}, {Role: llm.RoleAssistant, Content: "ok2"}},
+		{{Role: llm.RoleUser, Content: "T3:" + strings.Repeat("丙", 260)}, {Role: llm.RoleAssistant, Content: "ok3"}},
+	}, nil)
+
+	usages := []llm.Usage{
+		{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110, PromptCacheHitTokens: 64, PromptCacheMissTokens: 36},
+		{PromptTokens: 120, CompletionTokens: 12, TotalTokens: 132, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1},
+		{PromptTokens: 80, CompletionTokens: 8, TotalTokens: 88, PromptCacheHitTokens: 0, PromptCacheMissTokens: 80},
+	}
+	idx := 0
+	client := &mockDreamClient{
+		fn: func(ctx context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
+			u := usages[idx]
+			idx++
+			return llm.ChatResponse{
+				Message:      llm.Message{Role: llm.RoleAssistant, Content: fmt.Sprintf("# Memory v%d\n- ok", idx)},
+				FinishReason: "stop",
+				Usage:        u,
+			}, nil
+		},
+	}
+	res, err := Dream(context.Background(), client, DreamOptions{
+		SessionDir:       dir,
+		Model:            "offline",
+		MaxContextTokens: 1200,
+		MaxMemoryTokens:  300,
+	})
+	if err != nil {
+		t.Fatalf("Dream failed: %v", err)
+	}
+	want := llm.Usage{PromptTokens: 300, CompletionTokens: 30, TotalTokens: 330, PromptCacheHitTokens: 64, PromptCacheMissTokens: 116}
+	if res.Batches != 3 || res.Usage != want {
+		t.Fatalf("res = %+v, want batches=3 usage=%+v", res, want)
+	}
+
+	// 2. 全缺失批次保持不可用 (-1, -1)。
+	dir2 := t.TempDir()
+	saveSyntheticSession(t, dir2, "sess_missing", time.Now().UTC(), [][]llm.Message{
+		{{Role: llm.RoleUser, Content: "hello"}, {Role: llm.RoleAssistant, Content: "world"}},
+	}, nil)
+	missingClient := &mockDreamClient{
+		fn: func(ctx context.Context, req llm.ChatRequest) (llm.ChatResponse, error) {
+			return llm.ChatResponse{
+				Message:      llm.Message{Role: llm.RoleAssistant, Content: "# Memory\n- ok"},
+				FinishReason: "stop",
+				Usage:        llm.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1},
+			}, nil
+		},
+	}
+	res2, err := Dream(context.Background(), missingClient, DreamOptions{SessionDir: dir2, Model: "offline"})
+	if err != nil {
+		t.Fatalf("Dream all-missing failed: %v", err)
+	}
+	wantMissing := llm.Usage{PromptTokens: 40, CompletionTokens: 10, TotalTokens: 50, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1}
+	if res2.Usage != wantMissing || res2.Usage.HasCacheUsage() {
+		t.Fatalf("all-missing dream usage = %+v, want %+v", res2.Usage, wantMissing)
+	}
+}

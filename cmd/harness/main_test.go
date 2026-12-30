@@ -564,3 +564,134 @@ func TestCLIDreamCrossProjectInjectionIsolationAndCompaction(t *testing.T) {
 		}
 	}
 }
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	fn()
+	_ = w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	if _, err := buf.ReadFrom(r); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	return buf.String()
+}
+
+func TestFormatCacheUsageAndCLICacheOutput(t *testing.T) {
+	// 1. 终端展示格式：正常命中率、显式 0 命中、显式 0/0 分母为零、缺失、半对缺失。
+	cases := []struct {
+		u    llm.Usage
+		want string
+	}{
+		{llm.Usage{PromptCacheHitTokens: 900, PromptCacheMissTokens: 200}, "hit=900 miss=200 (81.8%)"},
+		{llm.Usage{PromptCacheHitTokens: 0, PromptCacheMissTokens: 100}, "hit=0 miss=100 (0.0%)"},
+		{llm.Usage{PromptCacheHitTokens: 0, PromptCacheMissTokens: 0}, "hit=0 miss=0 (N/A)"},
+		{llm.NewUsage(), "hit=N/A miss=N/A (N/A)"},
+		{llm.Usage{PromptCacheHitTokens: 64, PromptCacheMissTokens: -1}, "hit=N/A miss=N/A (N/A)"},
+	}
+	for _, tc := range cases {
+		if got := formatCacheUsage(tc.u); got != tc.want {
+			t.Fatalf("formatCacheUsage(%+v) = %q, want %q", tc.u, got, tc.want)
+		}
+	}
+
+	// 2. 端到端 CLI：2 步工具调用（0% + 90% => 累计 900/1100 = 81.8%）+ Trace + Session + Dream（缺失缓存 => N/A）。
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req llm.ChatRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		if strings.Contains(req.Messages[0].Content, "全局长期记忆整理者") {
+			// Dream 响应缺失缓存字段，验证终端展示 N/A。
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"# Memory\n- concise"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":50}}`)
+			return
+		}
+		step++
+		if step == 1 {
+			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"note.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":100}}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"all good"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":20,"total_tokens":1020,"prompt_cache_hit_tokens":900,"prompt_cache_miss_tokens":100}}`)
+	}))
+	defer server.Close()
+
+	sessDir, wd := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(wd, "note.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tracePath := filepath.Join(t.TempDir(), "cache.jsonl")
+	setTestCLIEnv(t, server.URL, sessDir, wd, tracePath)
+
+	var exitCode int
+	runOut := captureStdout(t, func() {
+		exitCode = runCLI(t.Context(), []string{"read note.txt"})
+	})
+	if exitCode != 0 {
+		t.Fatalf("runCLI exit=%d, want 0", exitCode)
+	}
+	if !strings.Contains(runOut, "tokens: prompt=1100 completion=30 total=1130 | cache: hit=900 miss=200 (81.8%)") {
+		t.Fatalf("unexpected CLI summary output:\n%s", runOut)
+	}
+
+	// 验证 Trace JSONL 只落盘原始计数。
+	traceBytes, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(traceBytes, []byte("hit_rate")) {
+		t.Fatalf("trace must not persist percentage fields:\n%s", traceBytes)
+	}
+	var llmUsages []llm.Usage
+	var runEndUsage llm.Usage
+	for _, line := range bytes.Split(bytes.TrimSpace(traceBytes), []byte("\n")) {
+		var ev trace.Event
+		if err := json.Unmarshal(line, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == trace.EventLLMCall && ev.LLMCall != nil {
+			llmUsages = append(llmUsages, ev.LLMCall.Usage)
+		}
+		if ev.Type == trace.EventRunEnd && ev.RunEnd != nil {
+			runEndUsage = ev.RunEnd.TotalUsage
+		}
+	}
+	if len(llmUsages) != 2 || llmUsages[0].PromptCacheHitTokens != 0 || llmUsages[0].PromptCacheMissTokens != 100 ||
+		llmUsages[1].PromptCacheHitTokens != 900 || llmUsages[1].PromptCacheMissTokens != 100 ||
+		runEndUsage.PromptCacheHitTokens != 900 || runEndUsage.PromptCacheMissTokens != 200 {
+		t.Fatalf("unexpected trace usages: llm=%+v end=%+v", llmUsages, runEndUsage)
+	}
+
+	// 验证 Session turns 原始计数。
+	entries, err := os.ReadDir(sessDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("sessions: %v %v", entries, err)
+	}
+	sessID := strings.TrimSuffix(entries[0].Name(), ".json")
+	s, err := (session.Store{Dir: sessDir}).Load(sessID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Turns[0].Usage != runEndUsage {
+		t.Fatalf("session turn usage = %+v, want %+v", s.Turns[0].Usage, runEndUsage)
+	}
+
+	// 验证 --dream 缺失缓存字段时展示 hit=N/A miss=N/A (N/A)。
+	dreamOut := captureStdout(t, func() {
+		exitCode = runCLI(t.Context(), []string{"--dream", "--session-dir", sessDir})
+	})
+	if exitCode != 0 {
+		t.Fatalf("dream exit=%d, want 0", exitCode)
+	}
+	if !strings.Contains(dreamOut, "tokens: prompt=40 completion=10 total=50 | cache: hit=N/A miss=N/A (N/A)") {
+		t.Fatalf("unexpected dream output:\n%s", dreamOut)
+	}
+}

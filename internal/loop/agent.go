@@ -148,6 +148,7 @@ func (a *Agent) executeRun(
 		maxContextTokens:    a.opts.MaxContextTokens,
 		thresholdTokens:     int(math.Ceil(float64(a.opts.MaxContextTokens) * a.opts.CompactThreshold)),
 		maxRepeatedFailures: a.opts.MaxRepeatedFailures,
+		totalUsage:          llm.NewUsage(),
 	}
 
 	_ = run.tracer.Write(trace.Event{

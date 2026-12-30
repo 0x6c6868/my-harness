@@ -11,8 +11,8 @@
 - **会话持久化（`internal/session`）**：默认保存到 `~/.my-harness/sessions/`（支持 `--session-dir` 隔离），仅在显式传入 `--session ID` 时恢复，完整保留原始历史与压缩状态。
 - **跨项目全局记忆与增量整理（`internal/memory`）**：全局共享 `MEMORY.md` 与 `dream_state.json`（默认位于 `~/.my-harness/`，传入 `--session-dir` 时完全隔离在该目录内；`dream_state.json` 记录 `sessions: SessionID -> 已处理轮数`）。普通运行启动时加载一次有上限的 `MEMORY.md`，作为低权限 `user` 参考置于基础 System 后、摘要与历史之前（不进入 `system` 角色），计入总预算但不写入 History、Session 或压缩。手动执行 `--dream` 按 Session ID 与已处理轮次增量扫描会话、动态分批滚动整理并逐批原子落盘，失败或单轮超限时保留已成功批次并可续跑。
 - **3 个内置工具（`internal/tools`）**：`read_file`、`write_file`、`run_shell`（基于工作目录解析路径，支持独立进程组 `Setpgid` + 负 PID `SIGKILL` 超时清理）。
-- **JSONL Trace（`internal/trace`）**：记录 `run_start`、`llm_call`、`tool_call`、`run_end` 4 类事件，逐条 `Flush()` 防止异常退出丢现场。
-- **OpenAI 兼容客户端（`internal/llm`）**：默认对接 DeepSeek（`deepseek-chat`），支持 `--debug` 打印完整 HTTP 请求与原始响应 JSON。
+- **JSONL Trace（`internal/trace`）**：记录 `run_start`、`llm_call`、`tool_call`、`compaction`、`run_end` 事件，逐条 `Flush()` 防止异常退出丢现场。
+- **OpenAI 兼容客户端与缓存统计（`internal/llm`）**：默认对接 DeepSeek（`deepseek-chat`），支持 `--debug` 打印完整 HTTP 请求与原始响应 JSON；扩展 `llm.Usage` 解析服务端原始 `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`（未返回记 `-1`，显式 `0` 保留，仅累计成对有效非负值，兼容旧 Session 缺字段），贯穿 `llm_call`、压缩（含重试）、Run 总计、Session `turns` 与 `--dream` 汇总；仅落盘原始计数，终端动态展示累计 `hit/(hit+miss)` 命中率（缺失或分母为 0 显示 `N/A`）。
 
 ## 目录结构
 

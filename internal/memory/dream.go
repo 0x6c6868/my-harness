@@ -67,7 +67,7 @@ func Dream(ctx context.Context, client llm.Client, opts DreamOptions) (DreamResu
 		warnOut = io.Discard
 	}
 
-	var res DreamResult
+	res := DreamResult{Usage: llm.NewUsage()}
 	state, err := memStore.LoadState()
 	if err != nil {
 		return res, err

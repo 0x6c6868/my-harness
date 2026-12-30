@@ -66,7 +66,7 @@ type openAIResponse struct {
 		Message      Message `json:"message"`
 		FinishReason string  `json:"finish_reason"`
 	} `json:"choices"`
-	Usage Usage `json:"usage"`
+	Usage *Usage `json:"usage"`
 	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
@@ -74,11 +74,18 @@ type openAIResponse struct {
 	} `json:"error,omitempty"`
 }
 
+func (r openAIResponse) usage() Usage {
+	if r.Usage == nil {
+		return NewUsage()
+	}
+	return *r.Usage
+}
+
 // Chat 发送一轮 Chat Completions 请求并解析普通回复或 tool_calls。
 func (c *OpenAIClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("llm: marshal request: %w", err)
+		return ChatResponse{Usage: NewUsage()}, fmt.Errorf("llm: marshal request: %w", err)
 	}
 
 	endpoint := c.baseURL + "/chat/completions"
@@ -87,20 +94,20 @@ func (c *OpenAIClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse,
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("llm: build request: %w", err)
+		return ChatResponse{Usage: NewUsage()}, fmt.Errorf("llm: build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("llm: send request: %w", err)
+		return ChatResponse{Usage: NewUsage()}, fmt.Errorf("llm: send request: %w", err)
 	}
 	defer httpResp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(httpResp.Body, maxResponseBytes))
 	if err != nil {
-		return ChatResponse{}, fmt.Errorf("llm: read response: %w", err)
+		return ChatResponse{Usage: NewUsage()}, fmt.Errorf("llm: read response: %w", err)
 	}
 	if c.debugOut != nil {
 		fmt.Fprintf(c.debugOut, "<<< HTTP %d\n%s\n\n", httpResp.StatusCode, prettyJSON(body))
@@ -122,21 +129,21 @@ func (c *OpenAIClient) Chat(ctx context.Context, req ChatRequest) (ChatResponse,
 				apiErr.Message = apiErr.Message[:300] + "..."
 			}
 		}
-		return ChatResponse{Usage: parsed.Usage}, apiErr
+		return ChatResponse{Usage: parsed.usage()}, apiErr
 	}
 
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return ChatResponse{}, fmt.Errorf("llm: decode response: %w", err)
+		return ChatResponse{Usage: NewUsage()}, fmt.Errorf("llm: decode response: %w", err)
 	}
 	if len(parsed.Choices) == 0 {
-		return ChatResponse{Usage: parsed.Usage}, ErrNoChoices
+		return ChatResponse{Usage: parsed.usage()}, ErrNoChoices
 	}
 
 	choice := parsed.Choices[0]
 	return ChatResponse{
 		Message:      choice.Message,
 		FinishReason: choice.FinishReason,
-		Usage:        parsed.Usage,
+		Usage:        parsed.usage(),
 	}, nil
 }
 

@@ -1,6 +1,9 @@
 package llm
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
 
 // Role 表示对话消息角色。
 type Role string
@@ -56,18 +59,98 @@ type ChatRequest struct {
 	MaxTokens   int        `json:"max_tokens,omitempty"`
 }
 
-// Usage 记录单次模型调用的 Token 消耗。
+// CacheTokensUnavailable 表示服务端未返回该缓存统计字段（区别于显式返回的 0）。
+const CacheTokensUnavailable = -1
+
+// Usage 记录单次模型调用或累计汇总的 Token 消耗。
+// PromptCacheHitTokens / PromptCacheMissTokens 对应 DeepSeek 服务端原始字段，
+// 字段未返回时为 CacheTokensUnavailable（-1），显式 0 保留。
 type Usage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens          int `json:"prompt_tokens"`
+	CompletionTokens      int `json:"completion_tokens"`
+	TotalTokens           int `json:"total_tokens"`
+	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
+	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
 }
 
-// Add 累加主请求和摘要请求的实际消耗。
+// NewUsage 返回缓存统计初始化为不可用（-1）的 Usage 累加器。
+func NewUsage() Usage {
+	return Usage{
+		PromptCacheHitTokens:  CacheTokensUnavailable,
+		PromptCacheMissTokens: CacheTokensUnavailable,
+	}
+}
+
+// HasCacheUsage 仅在 hit 与 miss 均为有效非负值（成对存在）时返回 true。
+func (u Usage) HasCacheUsage() bool {
+	return u.PromptCacheHitTokens >= 0 && u.PromptCacheMissTokens >= 0
+}
+
+// CacheHitRate 返回按累计 hit/(hit+miss) 动态计算的命中率（0~1）；
+// 缓存字段缺失或分母为 0 时返回 (0, false)。
+func (u Usage) CacheHitRate() (float64, bool) {
+	if !u.HasCacheUsage() {
+		return 0, false
+	}
+	denom := u.PromptCacheHitTokens + u.PromptCacheMissTokens
+	if denom <= 0 {
+		return 0, false
+	}
+	return float64(u.PromptCacheHitTokens) / float64(denom), true
+}
+
+// UnmarshalJSON 解析 Token 用量；未返回或为 null 的缓存字段统一置为 -1，显式 0 保留。
+func (u *Usage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		PromptTokens          int  `json:"prompt_tokens"`
+		CompletionTokens      int  `json:"completion_tokens"`
+		TotalTokens           int  `json:"total_tokens"`
+		PromptCacheHitTokens  *int `json:"prompt_cache_hit_tokens"`
+		PromptCacheMissTokens *int `json:"prompt_cache_miss_tokens"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	u.PromptTokens = raw.PromptTokens
+	u.CompletionTokens = raw.CompletionTokens
+	u.TotalTokens = raw.TotalTokens
+	u.PromptCacheHitTokens = CacheTokensUnavailable
+	u.PromptCacheMissTokens = CacheTokensUnavailable
+	if raw.PromptCacheHitTokens != nil {
+		u.PromptCacheHitTokens = *raw.PromptCacheHitTokens
+	}
+	if raw.PromptCacheMissTokens != nil {
+		u.PromptCacheMissTokens = *raw.PromptCacheMissTokens
+	}
+	return nil
+}
+
+// Add 累加主请求、摘要重试或嵌套子汇总的实际消耗。
+// 原 prompt/completion/total 不受影响；缓存字段仅累计成对有效非负值，
+// 缺失整对忽略；全缺失保持不可用（-1），并兼顾 Go 零值累加器。
 func (u *Usage) Add(other Usage) {
+	if other == (Usage{}) {
+		return
+	}
+	wasZero := *u == (Usage{})
 	u.PromptTokens += other.PromptTokens
 	u.CompletionTokens += other.CompletionTokens
 	u.TotalTokens += other.TotalTokens
+
+	if other.HasCacheUsage() {
+		if wasZero || !u.HasCacheUsage() {
+			u.PromptCacheHitTokens = other.PromptCacheHitTokens
+			u.PromptCacheMissTokens = other.PromptCacheMissTokens
+		} else {
+			u.PromptCacheHitTokens += other.PromptCacheHitTokens
+			u.PromptCacheMissTokens += other.PromptCacheMissTokens
+		}
+		return
+	}
+	if wasZero || !u.HasCacheUsage() {
+		u.PromptCacheHitTokens = CacheTokensUnavailable
+		u.PromptCacheMissTokens = CacheTokensUnavailable
+	}
 }
 
 // ChatResponse 表示一次模型调用的结构化结果。

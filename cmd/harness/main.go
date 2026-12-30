@@ -198,9 +198,10 @@ func runDream(ctx context.Context, client llm.Client, cfg config.Config) int {
 		return 0
 	}
 	memDir := memory.DirForSessionDir(cfg.SessionDir)
-	fmt.Printf("dream: consolidated batches=%d turns=%d | tokens: prompt=%d completion=%d total=%d\nmemory: %s\nstate: %s\n",
+	fmt.Printf("dream: consolidated batches=%d turns=%d | tokens: prompt=%d completion=%d total=%d | cache: %s\nmemory: %s\nstate: %s\n",
 		res.Batches, res.ProcessedTurns,
 		res.Usage.PromptTokens, res.Usage.CompletionTokens, res.Usage.TotalTokens,
+		formatCacheUsage(res.Usage),
 		filepath.Join(memDir, memory.MemoryFileName), filepath.Join(memDir, memory.DreamStateFileName))
 	return 0
 }
@@ -318,10 +319,22 @@ func printResponse(res loop.AgentResult, tracePath string) {
 	if res.Response.Message.Content != "" {
 		fmt.Println(res.Response.Message.Content)
 	}
-	fmt.Printf("\n--- stop=%s steps=%d elapsed=%s finish=%s | tokens: prompt=%d completion=%d total=%d ---\n",
+	fmt.Printf("\n--- stop=%s steps=%d elapsed=%s finish=%s | tokens: prompt=%d completion=%d total=%d | cache: %s ---\n",
 		res.StopReason, res.Steps, res.Duration.Round(10*time.Millisecond),
-		res.Response.FinishReason, res.TotalUsage.PromptTokens, res.TotalUsage.CompletionTokens, res.TotalUsage.TotalTokens)
+		res.Response.FinishReason, res.TotalUsage.PromptTokens, res.TotalUsage.CompletionTokens, res.TotalUsage.TotalTokens,
+		formatCacheUsage(res.TotalUsage))
 	if tracePath != "" {
 		fmt.Printf("trace: %s\n", tracePath)
 	}
+}
+
+func formatCacheUsage(u llm.Usage) string {
+	if !u.HasCacheUsage() {
+		return "hit=N/A miss=N/A (N/A)"
+	}
+	rate, ok := u.CacheHitRate()
+	if !ok {
+		return fmt.Sprintf("hit=%d miss=%d (N/A)", u.PromptCacheHitTokens, u.PromptCacheMissTokens)
+	}
+	return fmt.Sprintf("hit=%d miss=%d (%.1f%%)", u.PromptCacheHitTokens, u.PromptCacheMissTokens, rate*100)
 }

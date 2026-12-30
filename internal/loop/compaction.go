@@ -30,6 +30,7 @@ func (r *agentRun) compact(ctx context.Context, step int, req *llm.ChatRequest, 
 	data := trace.CompactionData{
 		Trigger: "proactive", BeforeTokens: estimated, AfterTokens: estimated,
 		BeforeMessages: len(req.Messages), AfterMessages: len(req.Messages),
+		Usage: llm.NewUsage(),
 	}
 	if emergency {
 		data.Trigger = "overflow_fallback"

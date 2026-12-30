@@ -51,6 +51,7 @@ type recordedRun struct {
 	err         error
 	requests    []llm.ChatRequest
 	compactions []trace.CompactionData
+	events      []trace.Event
 	mainSteps   []int
 }
 
@@ -76,6 +77,7 @@ func runScript(t *testing.T, req llm.ChatRequest, opts Options, replies ...mockR
 		if err := json.Unmarshal(line, &event); err != nil {
 			t.Fatal(err)
 		}
+		run.events = append(run.events, event)
 		switch event.Type {
 		case trace.EventCompaction:
 			if event.Compaction == nil || event.Step < 1 || event.Timestamp == "" || event.RunID != "compact" {
@@ -326,5 +328,65 @@ func TestSummaryInputBoundedToWindow(t *testing.T) {
 	}
 	if _, err := summaryRequest("model", 50, in, 6); err == nil {
 		t.Fatal("expected error when window is too small for prompt")
+	}
+}
+
+func TestCacheUsageAcrossLLMCallCompactionRetriesAndRunEnd(t *testing.T) {
+	// 1. 混合场景：压缩第 1 次空摘要返回显式 0 命中，第 2 次重试缺失缓存字段，主请求返回高命中；
+	// 验证 compaction.usage、llm_call.usage、run_end.total_usage 全部正确累计。
+	retryEmpty := reply("   ")
+	retryEmpty.resp.Usage = llm.Usage{PromptTokens: 100, CompletionTokens: 5, TotalTokens: 105, PromptCacheHitTokens: 0, PromptCacheMissTokens: 100}
+	retryOK := reply("简短摘要")
+	retryOK.resp.Usage = llm.Usage{PromptTokens: 100, CompletionTokens: 10, TotalTokens: 110, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1}
+	mainOK := reply("done")
+	mainOK.resp.Usage = llm.Usage{PromptTokens: 1000, CompletionTokens: 20, TotalTokens: 1020, PromptCacheHitTokens: 900, PromptCacheMissTokens: 100}
+
+	got := runScript(t, historyRequest(900), Options{MaxSteps: 1, MaxContextTokens: 1000}, retryEmpty, retryOK, mainOK)
+	if got.err != nil {
+		t.Fatalf("unexpected err: %v", got.err)
+	}
+	comp := got.event(t, "proactive", "succeeded", 1)
+	wantComp := llm.Usage{PromptTokens: 200, CompletionTokens: 15, TotalTokens: 215, PromptCacheHitTokens: 0, PromptCacheMissTokens: 100}
+	if comp.Usage != wantComp {
+		t.Fatalf("compaction usage = %+v, want %+v", comp.Usage, wantComp)
+	}
+	wantTotal := llm.Usage{PromptTokens: 1200, CompletionTokens: 35, TotalTokens: 1235, PromptCacheHitTokens: 900, PromptCacheMissTokens: 200}
+	if got.result.TotalUsage != wantTotal {
+		t.Fatalf("total usage = %+v, want %+v", got.result.TotalUsage, wantTotal)
+	}
+	var sawLLMCall, sawRunEnd bool
+	for _, ev := range got.events {
+		if ev.Type == trace.EventLLMCall && ev.LLMCall != nil {
+			sawLLMCall = true
+			if ev.LLMCall.Usage != mainOK.resp.Usage {
+				t.Fatalf("llm_call usage = %+v, want %+v", ev.LLMCall.Usage, mainOK.resp.Usage)
+			}
+		}
+		if ev.Type == trace.EventRunEnd && ev.RunEnd != nil {
+			sawRunEnd = true
+			if ev.RunEnd.TotalUsage != wantTotal {
+				t.Fatalf("run_end total_usage = %+v, want %+v", ev.RunEnd.TotalUsage, wantTotal)
+			}
+		}
+	}
+	if !sawLLMCall || !sawRunEnd {
+		t.Fatalf("missing trace events: llm_call=%v run_end=%v", sawLLMCall, sawRunEnd)
+	}
+
+	// 2. 全缺失场景：压缩与主请求均无缓存字段时，compaction 与 run_end 保持不可用 (-1, -1)。
+	sumMissing := reply("简短摘要")
+	sumMissing.resp.Usage = llm.Usage{PromptTokens: 50, CompletionTokens: 5, TotalTokens: 55, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1}
+	mainMissing := reply("done")
+	mainMissing.resp.Usage = llm.Usage{PromptTokens: 60, CompletionTokens: 6, TotalTokens: 66, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1}
+	gotMissing := runScript(t, historyRequest(900), Options{MaxSteps: 1, MaxContextTokens: 1000}, sumMissing, mainMissing)
+	if gotMissing.err != nil {
+		t.Fatalf("all-missing run err: %v", gotMissing.err)
+	}
+	if gotMissing.event(t, "proactive", "succeeded", 0).Usage != sumMissing.resp.Usage {
+		t.Fatalf("missing compaction usage = %+v", gotMissing.compactions[0].Usage)
+	}
+	wantAllMissing := llm.Usage{PromptTokens: 110, CompletionTokens: 11, TotalTokens: 121, PromptCacheHitTokens: -1, PromptCacheMissTokens: -1}
+	if gotMissing.result.TotalUsage != wantAllMissing {
+		t.Fatalf("all-missing total usage = %+v, want %+v", gotMissing.result.TotalUsage, wantAllMissing)
 	}
 }
