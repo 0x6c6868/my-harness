@@ -13,6 +13,29 @@ import (
 	"time"
 )
 
+func testLocalExecutor(t *testing.T, dir string) *LocalExecutor {
+	t.Helper()
+	e, err := NewLocalExecutor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func TestLocalExecutorKeepsInitialDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	e := testLocalExecutor(t, "")
+	t.Chdir(t.TempDir())
+	if err := e.WriteFile(t.Context(), "sample.txt", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "sample.txt"))
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("initial directory: got %q, err=%v", data, err)
+	}
+}
+
 func TestRegisterBuiltins(t *testing.T) {
 	dir := t.TempDir()
 	reg, err := NewDefaultRegistry(dir)
@@ -34,7 +57,7 @@ func TestReadFileFullAndPagination(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tool := NewReadFileTool(dir)
+	tool := &ReadFileTool{executor: testLocalExecutor(t, dir)}
 
 	// 1. 不传分页参数时读取全文，带总行数与行号。
 	full, err := tool.Execute(t.Context(), json.RawMessage(`{"path":"sample.txt"}`))
@@ -77,7 +100,7 @@ func TestReadFileFullAndPagination(t *testing.T) {
 
 func TestWriteFileAutoCreateParentDirs(t *testing.T) {
 	dir := t.TempDir()
-	tool := NewWriteFileTool(dir)
+	tool := &WriteFileTool{executor: testLocalExecutor(t, dir)}
 
 	payload := "package demo\n\nfunc Hi() string { return \"hi\" }\n"
 	args, _ := json.Marshal(map[string]any{
@@ -118,7 +141,7 @@ func TestWriteFileAutoCreateParentDirs(t *testing.T) {
 
 func TestRunShellStdoutStderrAndNonZeroExit(t *testing.T) {
 	dir := t.TempDir()
-	tool := NewRunShellTool(dir)
+	tool := &RunShellTool{executor: testLocalExecutor(t, dir)}
 
 	// 1. 正常退出且工作目录生效。
 	out, err := tool.Execute(t.Context(), json.RawMessage(`{"command":"pwd && echo out_ok && echo err_note >&2"}`))
@@ -164,7 +187,7 @@ func TestRunShellStdoutStderrAndNonZeroExit(t *testing.T) {
 
 func TestRunShellTimeoutKillsProcessGroup(t *testing.T) {
 	dir := t.TempDir()
-	tool := NewRunShellTool(dir)
+	tool := &RunShellTool{executor: testLocalExecutor(t, dir)}
 	tool.defaultTimeout = 250 * time.Millisecond
 
 	pidFile := filepath.Join(dir, "child.pid")

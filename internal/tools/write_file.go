@@ -5,18 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
+	"io/fs"
+	"strings"
 )
 
 // WriteFileTool 将完整内容写入目标文件，自动创建缺失父目录，并返回简洁确认信息。
 type WriteFileTool struct {
-	workDir string
-}
-
-// NewWriteFileTool 创建绑定指定工作目录的 write_file 工具。
-func NewWriteFileTool(workDir string) *WriteFileTool {
-	return &WriteFileTool{workDir: workDir}
+	executor Executor
 }
 
 func (t *WriteFileTool) Definition() Definition {
@@ -58,25 +53,24 @@ func (t *WriteFileTool) Execute(ctx context.Context, rawArgs json.RawMessage) (s
 		return "", fmt.Errorf("content is required for write_file. Pass the complete file text (or \"\" for an empty file)")
 	}
 
-	fullPath, err := resolvePath(t.workDir, args.Path)
-	if err != nil {
-		return "", fmt.Errorf("write_file: %w. Provide a non-empty file path relative to the working directory", err)
+	if strings.TrimSpace(args.Path) == "" {
+		return "", fmt.Errorf("write_file: path is required. Provide a non-empty file path relative to the working directory")
 	}
-
-	if info, statErr := os.Stat(fullPath); statErr == nil && info.IsDir() {
-		return "", fmt.Errorf("cannot write %q: target is an existing directory. Pass a file path inside that directory instead", args.Path)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return "", fmt.Errorf("permission denied creating parent directory for %q (%q). Do not retry the same path; check permissions or inform the user", args.Path, fullPath)
-		}
-		return "", fmt.Errorf("create parent directory for %q: %w", args.Path, err)
-	}
-
 	data := []byte(*args.Content)
-	if err := os.WriteFile(fullPath, data, 0o644); err != nil {
-		if errors.Is(err, os.ErrPermission) {
+	if err := t.executor.WriteFile(ctx, args.Path, data); err != nil {
+		if errors.Is(err, ErrIsDirectory) {
+			return "", fmt.Errorf("cannot write %q: target is an existing directory. Pass a file path inside that directory instead", args.Path)
+		}
+
+		fullPath, op := fileErrorDetails(args.Path, err)
+		if op == "mkdir" {
+			if errors.Is(err, fs.ErrPermission) {
+				return "", fmt.Errorf("permission denied creating parent directory for %q (%q). Do not retry the same path; check permissions or inform the user", args.Path, fullPath)
+			}
+			return "", fmt.Errorf("create parent directory for %q: %w", args.Path, err)
+		}
+
+		if errors.Is(err, fs.ErrPermission) {
 			return "", fmt.Errorf("permission denied writing %q (%q). Do not retry the same path; check file permissions or inform the user", args.Path, fullPath)
 		}
 		return "", fmt.Errorf("write %q: %w", args.Path, err)

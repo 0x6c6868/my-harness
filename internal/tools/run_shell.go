@@ -1,14 +1,11 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -19,13 +16,8 @@ const (
 
 // RunShellTool 在固定工作目录下执行 Shell 命令，使用独立进程组防止超时后子进程残留。
 type RunShellTool struct {
-	workDir        string
+	executor       Executor
 	defaultTimeout time.Duration // 仅用于覆盖默认超时（零值时使用 30s）
-}
-
-// NewRunShellTool 创建绑定指定工作目录的 run_shell 工具。
-func NewRunShellTool(workDir string) *RunShellTool {
-	return &RunShellTool{workDir: workDir}
 }
 
 func (t *RunShellTool) Definition() Definition {
@@ -76,28 +68,7 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "sh", "-c", args.Command)
-	cmd.Dir = t.workDir
-	// 创建独立进程组并在取消/超时时杀死整个进程组，防止后台子进程残留。
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	}
-	cmd.WaitDelay = 500 * time.Millisecond
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	runErr := cmd.Run()
-
+	result, runErr := t.executor.RunShell(cmdCtx, args.Command)
 	// 若是父级 ctx 被整体取消或总超时，向上返回让 Harness 生命周期守卫终止循环。
 	if ctx.Err() != nil {
 		return "", ctx.Err()
@@ -105,23 +76,19 @@ func (t *RunShellTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 
 	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
 		note := fmt.Sprintf("command timed out after %s; check for interactive prompts/hanging processes, split the command, or retry with a larger timeout_sec (up to %ds)", timeout, maxShellTimeoutSec)
-		out := formatShellOutput(-1, stdout.String(), stderr.String(), note)
+		out := formatShellOutput(-1, result.Stdout, result.Stderr, note)
 		return out, fmt.Errorf("command timed out after %s", timeout)
 	}
 
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			code := exitErr.ExitCode()
-			note := shellExitHint(code, stderr.String())
-			out := formatShellOutput(code, stdout.String(), stderr.String(), note)
-			return out, fmt.Errorf("command exited with code %d", code)
-		}
-		out := formatShellOutput(-1, stdout.String(), stderr.String(), runErr.Error())
+		out := formatShellOutput(-1, result.Stdout, result.Stderr, runErr.Error())
 		return out, fmt.Errorf("execute command: %w", runErr)
 	}
-
-	return formatShellOutput(0, stdout.String(), stderr.String(), ""), nil
+	if code := result.ExitCode; code != 0 {
+		out := formatShellOutput(code, result.Stdout, result.Stderr, shellExitHint(code, result.Stderr))
+		return out, fmt.Errorf("command exited with code %d", code)
+	}
+	return formatShellOutput(0, result.Stdout, result.Stderr, ""), nil
 }
 
 func (t *RunShellTool) resolveTimeout(timeoutSec *int) (time.Duration, error) {

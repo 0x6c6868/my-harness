@@ -5,19 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 )
 
 // ReadFileTool 读取工作区内文件内容，支持全文读取或按行分页读取。
 type ReadFileTool struct {
-	workDir string
-}
-
-// NewReadFileTool 创建绑定指定工作目录的 read_file 工具。
-func NewReadFileTool(workDir string) *ReadFileTool {
-	return &ReadFileTool{workDir: workDir}
+	executor Executor
 }
 
 func (t *ReadFileTool) Definition() Definition {
@@ -69,29 +64,27 @@ func (t *ReadFileTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 		return "", fmt.Errorf("limit_lines must be >= 1, got %d. Pass a positive count (e.g. limit_lines=200) or omit it", *args.LimitLines)
 	}
 
-	fullPath, err := resolvePath(t.workDir, args.Path)
-	if err != nil {
-		return "", fmt.Errorf("read_file: %w. Provide a non-empty file path relative to the working directory", err)
+	if strings.TrimSpace(args.Path) == "" {
+		return "", fmt.Errorf("read_file: path is required. Provide a non-empty file path relative to the working directory")
 	}
-
-	info, err := os.Stat(fullPath)
+	data, err := t.executor.ReadFile(ctx, args.Path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, ErrIsDirectory) {
+			return "", fmt.Errorf("%q is a directory, not a file. Use run_shell (e.g. \"ls -la %s\") to list directory contents", args.Path, args.Path)
+		}
+
+		fullPath, op := fileErrorDetails(args.Path, err)
+		if errors.Is(err, fs.ErrNotExist) {
 			parent := filepath.Dir(args.Path)
 			return "", fmt.Errorf("file %q not found (resolved to %q). Check the path or run_shell with \"ls -la %s\" to inspect the directory", args.Path, fullPath, parent)
 		}
-		if errors.Is(err, os.ErrPermission) {
-			return "", fmt.Errorf("permission denied accessing %q (%q). Do not retry the same path; check permissions or inform the user", args.Path, fullPath)
+		if op == "stat" {
+			if errors.Is(err, fs.ErrPermission) {
+				return "", fmt.Errorf("permission denied accessing %q (%q). Do not retry the same path; check permissions or inform the user", args.Path, fullPath)
+			}
+			return "", fmt.Errorf("stat %q: %w", args.Path, err)
 		}
-		return "", fmt.Errorf("stat %q: %w", args.Path, err)
-	}
-	if info.IsDir() {
-		return "", fmt.Errorf("%q is a directory, not a file. Use run_shell (e.g. \"ls -la %s\") to list directory contents", args.Path, args.Path)
-	}
-
-	data, err := os.ReadFile(fullPath)
-	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
+		if errors.Is(err, fs.ErrPermission) {
 			return "", fmt.Errorf("permission denied reading %q (%q). Do not retry the same path; check file permissions or inform the user", args.Path, fullPath)
 		}
 		return "", fmt.Errorf("read %q: %w", args.Path, err)
